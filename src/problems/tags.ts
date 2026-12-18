@@ -195,6 +195,16 @@ export function normalizeToCfTag(input: string): string {
   return ALIAS_TO_CF.get(cleaned) ?? cleaned
 }
 
+/** Returns true when `input` matches any known Chinese/English competitive programming tag alias. */
+export function isKnownAlgorithmTag(input: string): boolean {
+  const cleaned = input.trim().toLowerCase()
+  if (!cleaned) return false
+  if (ALIAS_TO_CF.has(cleaned)) return true
+  return TAG_MAPPINGS.some((entry) =>
+    entry.luoguNames.some((n) => n.toLowerCase() === cleaned),
+  )
+}
+
 /** Returns candidate Luogu tag name keywords corresponding to a user-provided tag string. */
 export function expandToLuoguTagKeywords(input: string): string[] {
   const cleaned = input.trim().toLowerCase()

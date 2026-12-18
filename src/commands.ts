@@ -1,10 +1,11 @@
 import type { Command, Context, Session } from '@luckylillia-dev/plugin-sdk'
 import { isLikelyNaturalLanguageConfigIntent } from './ai/config-parser.js'
 import { ALL_CONTEST_PLATFORMS } from './config.js'
+import { parseNumericRangeToken } from './problems/daily.js'
 import { parseProblemReference } from './problems/fetcher.js'
 import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import type { LuckyAcmService } from './service.js'
-import type { ContestPlatform } from './types.js'
+import type { ContestPlatform, DailyProblemSource, RandomPickMode } from './types.js'
 import { asPlainMessage, formatErrorMessage, stripSatoriMarkup } from './utils/text.js'
 import { normalizePushTime } from './utils/time.js'
 
@@ -72,13 +73,13 @@ function buildHelpMessage(cmd: string): string {
     `• 外榜 / ${cmd}.board [top数量 | 列表 | 搜索关键词]`,
     `• 查榜 <队名/学校/选手> [-c 赛事路径或关键词] [-o 仅正式队]`,
     `• 绑定外榜 <XCPCIO路径或链接 | clear> — 为本群固定赛事外榜`,
-    `3️⃣ 每日一题（OJ随机搜题 / AI自主出题 / 群聊AI配置）`,
-    `• 每日一题 [now | ai | oj | status | history | on | off]`,
+    `3️⃣ 每日一题（当日固定）与随机推题（Tag / AI 自然语言）`,
+    `• 每日一题 [status | history | on | off | 换题] — 当日固定同一题，重复查询结果一致`,
+    `• 随机推题 [标签/难度 或 自然语言描述] [-s cf|luogu|atcoder] [-t 标签] [-r 1600-1900] [--ai | --oj]`,
+    `  示例：随机推题 dp 图论 1600-1900 / 随机推题 一道适合区域赛银牌的反悔贪心思维题`,
     `• 配置每日一题 <自然语言要求> — 调用 AI 插件通过群聊直接修改本群配置`,
-    `  示例：配置每日一题 每天9点推一道CF 1600-1900分的dp或图论题`,
-    `  示例：配置每日一题 改成让AI每天20:00挑一道区域赛铜牌思维构造题`,
     `4️⃣ 在线 OJ 选题与 AI 做法判定`,
-    `• 选题 <题号或链接 | 每日一题 | clear>（支持 CF1900C / P1001 / abc300_d / OJ 链接）`,
+    `• 选题 <题号或链接 | 每日一题 | 随机题 | clear>（支持 CF1900C / P1001 / abc300_d / OJ 链接）`,
     `• 交做法 <你的解题思路>（也可直接「交做法 CF1900C 你的思路」）`,
     `• 给提示 [1|2|3] — 获取当前题目的分步不剧透提示`,
     `• ${cmd}.status — 查看本群配置与 AI 接入状态`,
@@ -348,13 +349,14 @@ export function registerAcmCommands(
       }),
   )
 
-  // 3a. Daily problem command
+  // 3a. Daily problem command (pinned per calendar day per group)
   addCmd(
     ctx
-      .command(`${prefix}.daily [action:text]`, '获取今日每日一题、查看配置或开关定时推送')
+      .command(`${prefix}.daily [action:text]`, '获取今日固定每日一题、查看配置、换题或开关定时推送')
       .alias('每日一题', '今日一题')
-      .option('ai', '--ai 本次强制使用 AI 插件出题')
-      .option('oj', '--oj 本次强制从在线 OJ 题库随机搜题')
+      .option('ai', '--ai 首次生成或换题时使用 AI 插件出题')
+      .option('oj', '--oj 首次生成或换题时从在线 OJ 题库随机搜题')
+      .option('refresh', '-r 强制重新抽取并替换今日每日一题（管理员）')
       .action(async ({ session, options }, rawAction) => {
         const action = typeof rawAction === 'string' ? stripSatoriMarkup(rawAction) : ''
         const groupId = getGroupKey(session)
@@ -403,15 +405,23 @@ export function registerAcmCommands(
           )
         }
 
+        const refreshMatch = /^(?:refresh|reroll|换题|重抽|重新抽取)(?:\s+(ai|oj))?$/i.exec(action)
+        const forceRegenerate = Boolean(options.refresh || refreshMatch)
+        if (forceRegenerate && service.config.requireAdminForConfig && !isGroupAdminSession(session)) {
+          return asPlainMessage('重新抽取并替换今日每日一题需要群管理员权限；如需额外随机刷题请使用「随机推题」。')
+        }
+
         try {
+          const modeHint = refreshMatch?.[1]?.toLowerCase()
           const modeOverride =
-            options.ai || /^ai$/i.test(action)
+            options.ai || modeHint === 'ai' || /^ai$/i.test(action)
               ? 'ai-generate'
-              : options.oj || /^oj$/i.test(action)
+              : options.oj || modeHint === 'oj' || /^oj$/i.test(action)
                 ? 'oj-search'
                 : undefined
           const { message } = await service.generateDailyProblemForGroup(groupId, {
             modeOverride,
+            forceRegenerate,
             push: false,
             recordHistory: true,
             botSid: session.bot.sid,
@@ -419,6 +429,89 @@ export function registerAcmCommands(
           return asPlainMessage(message)
         } catch (err) {
           return asPlainMessage(`❌ 获取每日一题失败：${formatErrorMessage(err)}`)
+        }
+      }),
+  )
+
+  // 3b. Random problem recommendation command (supports OJ tag search & AI natural-language search)
+  addCmd(
+    ctx
+      .command(`${prefix}.random [query:text]`, '随机推题，支持 OJ 标签/难度搜索与 AI 自然语言搜索')
+      .alias('随机推题', '推题', '抽题', '随机一题', '找题', `${prefix}.pick`)
+      .option('source', '-s <source:string> 指定 OJ 平台（cf/luogu/atcoder/any）')
+      .option('tags', '-t <tags:string> 指定算法标签（逗号分隔，支持中英文）')
+      .option('rating', '-r <range:string> 指定难度范围（如 1600-1900 或洛谷 3-5）')
+      .option('all', '--all 多标签须全部命中 (AND)')
+      .option('ai', '--ai 强制使用 AI 自然语言找题')
+      .option('oj', '--oj 强制使用在线 OJ 标签搜题')
+      .action(async ({ session, options }, rawQuery) => {
+        const query = typeof rawQuery === 'string' ? stripSatoriMarkup(rawQuery) : ''
+        const groupId = getGroupKey(session)
+
+        const sourceAliases: Record<string, DailyProblemSource> = {
+          cf: 'codeforces',
+          codeforces: 'codeforces',
+          lg: 'luogu',
+          luogu: 'luogu',
+          洛谷: 'luogu',
+          at: 'atcoder',
+          atcoder: 'atcoder',
+          any: 'any',
+        }
+        const source =
+          typeof options.source === 'string'
+            ? sourceAliases[options.source.trim().toLowerCase()]
+            : undefined
+
+        const tags =
+          typeof options.tags === 'string' && options.tags.trim()
+            ? options.tags
+                .split(/[,，、\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : undefined
+
+        let ratingMin: number | undefined
+        let ratingMax: number | undefined
+        let luoguDifficultyMin: number | undefined
+        let luoguDifficultyMax: number | undefined
+        if (typeof options.rating === 'string' && options.rating.trim()) {
+          const parsedRange = parseNumericRangeToken(options.rating)
+          if (!parsedRange) {
+            return asPlainMessage(
+              `无法解析难度范围「${options.rating}」，支持如 1600-1900、1800+、<=1500 或洛谷难度 3-5。`,
+            )
+          }
+          if (parsedRange.max <= 7 && parsedRange.min >= 1) {
+            luoguDifficultyMin = parsedRange.min
+            luoguDifficultyMax = parsedRange.max
+          } else {
+            ratingMin = parsedRange.min
+            ratingMax = parsedRange.max
+          }
+        }
+
+        const mode: RandomPickMode = options.ai ? 'ai-nl' : options.oj ? 'oj-tag' : 'auto'
+
+        try {
+          const { message } = await service.pickRandomProblemForGroup(
+            groupId,
+            {
+              query,
+              mode,
+              source,
+              tags,
+              tagMatchMode: options.all ? 'all' : undefined,
+              ratingMin,
+              ratingMax,
+              luoguDifficultyMin,
+              luoguDifficultyMax,
+            },
+            { botSid: session.bot.sid },
+          )
+          return asPlainMessage(message)
+        } catch (err) {
+          return asPlainMessage(`❌ 随机推题失败：${formatErrorMessage(err)}`)
         }
       }),
   )

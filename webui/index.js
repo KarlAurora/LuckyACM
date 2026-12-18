@@ -16,7 +16,7 @@ const TABS = [
   { id: 'groups', label: '分群配置与 AI 对话调参' },
   { id: 'contests', label: '在线比赛日程' },
   { id: 'scoreboard', label: 'ICPC/CCPC 实时外榜' },
-  { id: 'daily', label: '每日一题预览与推送' },
+  { id: 'daily', label: '每日一题与随机推题' },
   { id: 'judge', label: 'AI 做法判定与日志' },
 ]
 
@@ -970,10 +970,14 @@ function DailyTab() {
   const ctx = usePluginContext()
   const [groupId, setGroupId] = useState('')
   const [modeOverride, setModeOverride] = useState('')
-  const [output, setOutput] = useState('')
+  const [dailyOutput, setDailyOutput] = useState('')
+  const [randomQuery, setRandomQuery] = useState('')
+  const [randomMode, setRandomMode] = useState('auto')
+  const [randomSource, setRandomSource] = useState('')
+  const [randomOutput, setRandomOutput] = useState('')
   const [loading, setLoading] = useState(false)
 
-  const runDaily = async (push) => {
+  const runDaily = async (push, forceRegenerate = false) => {
     if (push && !groupId.trim()) {
       ctx.toast('推送到群需要填写 QQ 群号', 'warning')
       return
@@ -986,13 +990,52 @@ function DailyTab() {
         body: {
           groupId: groupId.trim() || 'preview',
           modeOverride: modeOverride || undefined,
+          forceRegenerate,
         },
       })
-      setOutput(res.message || '')
-      ctx.toast(push ? (res.sent ? '每日一题已推送到群' : '生成成功但未找到在线机器人') : '已生成预览')
+      setDailyOutput(res.message || '')
+      ctx.toast(
+        push
+          ? res.sent
+            ? '今日每日一题已推送到群'
+            : '生成成功但未找到在线机器人'
+          : res.isCachedToday
+            ? '已读取该群今日固定的每日一题'
+            : forceRegenerate
+              ? '已重新抽取今日每日一题'
+              : '已生成今日每日一题',
+      )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      setOutput(`执行失败：${msg}`)
+      setDailyOutput(`执行失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const runRandom = async (push) => {
+    if (push && !groupId.trim()) {
+      ctx.toast('推送到群需要填写 QQ 群号', 'warning')
+      return
+    }
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/problems/random`, {
+        method: 'POST',
+        body: {
+          groupId: groupId.trim() || 'preview',
+          query: randomQuery.trim() || undefined,
+          mode: randomMode,
+          source: randomSource || undefined,
+          push,
+        },
+      })
+      setRandomOutput(res.message || '')
+      ctx.toast(push ? (res.sent ? '随机题目已推送到群' : '抽题成功但未找到在线机器人') : '已生成随机推题')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setRandomOutput(`随机推题失败：${msg}`)
       ctx.toast(msg, 'error')
     } finally {
       setLoading(false)
@@ -1001,41 +1044,101 @@ function DailyTab() {
 
   return h(
     'div',
-    { style: STYLES.card },
-    h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🎯 每日一题预览与立即推送'),
+    { style: { display: 'grid', gap: 14 } },
     h(
       'div',
-      { style: STYLES.grid2 },
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🎯 今日每日一题（按日固定）'),
+      h(
+        'div',
+        { className: 'text-theme-muted', style: { fontSize: 12 } },
+        '同一群组在同一天内重复请求始终返回同一道已固定题目，并由 AI 总结完整题意与数据范围；如需重新抽取请点击「强制换题」。',
+      ),
+      h(
+        'div',
+        { style: STYLES.grid2 },
+        h(
+          FieldLabel,
+          { label: '目标群号（预览时可留空）' },
+          h('input', {
+            style: STYLES.input,
+            placeholder: '如 123456789',
+            value: groupId,
+            onChange: (e) => setGroupId(e.target.value),
+          }),
+        ),
+        h(
+          FieldLabel,
+          { label: '出题方式覆盖（首次抽题或换题生效）' },
+          h(SelectInput, {
+            value: modeOverride,
+            options: [{ value: '', label: '跟随该群配置' }, ...DAILY_MODE_OPTIONS],
+            onChange: setModeOverride,
+          }),
+        ),
+      ),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void runDaily(false, false) }, '查看 / 生成今日题'),
+        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(false, true) }, '强制换题'),
+        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(true, false) }, '推送今日题到群'),
+      ),
+      dailyOutput ? h('pre', { style: STYLES.pre }, dailyOutput) : null,
+    ),
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🎲 随机推题（支持 Tag 搜索 & AI 自然语言搜索）'),
+      h(
+        'div',
+        { className: 'text-theme-muted', style: { fontSize: 12 } },
+        '不影响今日固定的每日一题。输入标签/难度（如 “cf dp 图论 1600-1900” 或 “洛谷 线段树 提高+”）自动走 OJ 搜题；输入自然语言（如 “找一道适合区域赛银牌的反悔贪心思维题”）自动走 AI 找题并核验原题。',
+      ),
+      h(
+        'div',
+        { style: STYLES.grid2 },
+        h(
+          FieldLabel,
+          { label: '检索模式' },
+          h(SelectInput, {
+            value: randomMode,
+            options: [
+              { value: 'auto', label: '自动识别（标签 -> OJ / 自然语言 -> AI）' },
+              { value: 'oj-tag', label: '强制 OJ 题库标签搜题' },
+              { value: 'ai-nl', label: '强制 AI 自然语言找题' },
+            ],
+            onChange: setRandomMode,
+          }),
+        ),
+        h(
+          FieldLabel,
+          { label: '题库来源（可选）' },
+          h(SelectInput, {
+            value: randomSource,
+            options: [{ value: '', label: '自动 / 跟随群配置' }, ...DAILY_SOURCE_OPTIONS],
+            onChange: setRandomSource,
+          }),
+        ),
+      ),
       h(
         FieldLabel,
-        { label: '目标群号（预览时可留空使用默认配置）' },
+        { label: '标签/难度 或 AI 自然语言要求' },
         h('input', {
           style: STYLES.input,
-          placeholder: '如 123456789',
-          value: groupId,
-          onChange: (e) => setGroupId(e.target.value),
+          placeholder: '如：dp 图论 1600-1900  或  一道适合区域赛银牌的树形DP和贪心结合题',
+          value: randomQuery,
+          onChange: (e) => setRandomQuery(e.target.value),
         }),
       ),
       h(
-        FieldLabel,
-        { label: '本次出题方式覆盖' },
-        h(SelectInput, {
-          value: modeOverride,
-          options: [
-            { value: '', label: '跟随该群配置' },
-            ...DAILY_MODE_OPTIONS,
-          ],
-          onChange: setModeOverride,
-        }),
+        'div',
+        { style: STYLES.rowWrap },
+        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void runRandom(false) }, '随机推一题'),
+        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runRandom(true) }, '随机推题并发送到群'),
       ),
+      randomOutput ? h('pre', { style: STYLES.pre }, randomOutput) : null,
     ),
-    h(
-      'div',
-      { style: STYLES.rowWrap },
-      h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void runDaily(false) }, '预览抽题 / AI 出题'),
-      h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(true) }, '立即推送到群'),
-    ),
-    output ? h('pre', { style: STYLES.pre }, output) : null,
   )
 }
 

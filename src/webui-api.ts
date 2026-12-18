@@ -1,6 +1,13 @@
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { LuckyAcmService } from './service.js'
-import type { ContestPlatform, DailyProblemMode, GroupConfigPatch } from './types.js'
+import type {
+  ContestPlatform,
+  DailyProblemMode,
+  DailyProblemSource,
+  GroupConfigPatch,
+  RandomPickMode,
+  TagMatchMode,
+} from './types.js'
 import { formatErrorMessage } from './utils/text.js'
 
 export const WEBUI_API_PREFIX = '/api/lucky-acm'
@@ -179,13 +186,15 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
       const body = await readJsonBody<{
         groupId?: string
         modeOverride?: DailyProblemMode
+        forceRegenerate?: boolean
       }>(request)
       if (!body.isOk) return body.response
       const groupId = String(body.value.groupId ?? 'preview').trim() || 'preview'
       const res = await service.generateDailyProblemForGroup(groupId, {
         modeOverride: body.value.modeOverride,
+        forceRegenerate: Boolean(body.value.forceRegenerate),
         push: false,
-        recordHistory: false,
+        recordHistory: groupId !== 'preview',
       })
       return ok(res)
     },
@@ -195,16 +204,60 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
         groupId?: string
         botSid?: string
         modeOverride?: DailyProblemMode
+        forceRegenerate?: boolean
       }>(request)
       if (!body.isOk) return body.response
       const groupId = String(body.value.groupId ?? '').trim()
       if (!groupId) return fail('请提供目标群号 groupId', 400)
       const res = await service.generateDailyProblemForGroup(groupId, {
         modeOverride: body.value.modeOverride,
+        forceRegenerate: Boolean(body.value.forceRegenerate),
         push: true,
         recordHistory: true,
+        markScheduledPush: true,
         botSid: body.value.botSid,
       })
+      return ok(res)
+    },
+
+    'POST /problems/random': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        botSid?: string
+        query?: string
+        mode?: RandomPickMode
+        source?: DailyProblemSource
+        tags?: string[]
+        tagMatchMode?: TagMatchMode
+        ratingMin?: number
+        ratingMax?: number
+        luoguDifficultyMin?: number
+        luoguDifficultyMax?: number
+        push?: boolean
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? 'preview').trim() || 'preview'
+      if (body.value.push && !body.value.groupId?.trim()) {
+        return fail('推送到群需要填写目标群号 groupId', 400)
+      }
+      const res = await service.pickRandomProblemForGroup(
+        groupId,
+        {
+          query: body.value.query,
+          mode: body.value.mode,
+          source: body.value.source,
+          tags: Array.isArray(body.value.tags) ? body.value.tags : undefined,
+          tagMatchMode: body.value.tagMatchMode,
+          ratingMin: body.value.ratingMin,
+          ratingMax: body.value.ratingMax,
+          luoguDifficultyMin: body.value.luoguDifficultyMin,
+          luoguDifficultyMax: body.value.luoguDifficultyMax,
+        },
+        {
+          push: Boolean(body.value.push),
+          botSid: body.value.botSid,
+        },
+      )
       return ok(res)
     },
 

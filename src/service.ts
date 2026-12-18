@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import { Service, type Bot, type Context } from '@luckylillia-dev/plugin-sdk'
 import { AcmAiClient } from './ai/client.js'
 import { parseNaturalLanguageConfig } from './ai/config-parser.js'
+import { ProblemSummarizer } from './ai/problem-summarizer.js'
 import {
   formatJudgeResultMessage,
   generateProgressiveHint,
@@ -23,12 +24,16 @@ import type {
   GroupAcmSettings,
   GroupConfigPatch,
   JudgeAttempt,
+  OjProblem,
   PluginLogger,
+  RandomPickRecord,
+  RandomPickRequest,
   ScoreboardQueryOptions,
   ScoreboardQueryResult,
 } from './types.js'
 import { AcmHttpClient } from './utils/http.js'
 import { asPlainMessage, formatErrorMessage, truncateText } from './utils/text.js'
+import { getZonedDateParts } from './utils/time.js'
 
 const SCHEDULER_INTERVAL_MS = 60_000
 const BOT_STATUS_ONLINE = 1
@@ -55,6 +60,7 @@ export class LuckyAcmService extends Service {
   readonly scoreboard: ScoreboardService
   readonly problems: OjProblemService
   readonly ai: AcmAiClient
+  readonly summarizer: ProblemSummarizer
   readonly daily: DailyProblemEngine
   readonly scheduler: AcmScheduler
   private disposeTimer: (() => void) | null = null
@@ -104,7 +110,8 @@ export class LuckyAcmService extends Service {
       options.rng,
     )
     this.ai = new AcmAiClient(this.httpClient, () => this._config.ai, this.logger)
-    this.daily = new DailyProblemEngine(this.problems, this.ai, this.logger)
+    this.summarizer = new ProblemSummarizer(this.ai, this.problems, this.logger)
+    this.daily = new DailyProblemEngine(this.problems, this.ai, this.summarizer, this.logger)
     this.scheduler = new AcmScheduler(
       () => this._config,
       this.store,
@@ -293,32 +300,106 @@ export class LuckyAcmService extends Service {
     return { sent, count: result.contests.length, message }
   }
 
-  /** Generates a daily problem for a group and optionally pushes it immediately. */
+  /**
+   * Returns today's pinned daily problem for a group (generating & pinning it on the first call
+   * of the day, unless `forceRegenerate` is true). Optionally pushes it to the QQ group.
+   */
   async generateDailyProblemForGroup(
     groupId: string,
     options: {
       modeOverride?: DailyProblemMode
+      forceRegenerate?: boolean
       push?: boolean
       recordHistory?: boolean
+      markScheduledPush?: boolean
       botSid?: string
+      nowMs?: number
     } = {},
-  ): Promise<{ record: DailyProblemRecord; message: string; sent: boolean }> {
+  ): Promise<{ record: DailyProblemRecord; message: string; sent: boolean; isCachedToday: boolean }> {
     const group = this.store.getOrCreateGroup(groupId, { botSid: options.botSid })
-    const history = this.store.getDailyHistory(groupId)
-    const record = await this.daily.generateForGroup(group.dailyProblem, history, {
-      modeOverride: options.modeOverride,
-      timeZone: this._config.timezone,
+    const nowMs = options.nowMs ?? Date.now()
+    const todayKey = getZonedDateParts(nowMs, this._config.timezone).dateKey
+    const existingToday = this.store.getDailyProblemByDate(groupId, todayKey)
+
+    let record: DailyProblemRecord
+    let isCachedToday = false
+
+    if (existingToday && !options.forceRegenerate) {
+      record = existingToday
+      isCachedToday = true
+    } else {
+      const history = this.store.getDailyHistory(groupId)
+      record = await this.daily.generateForGroup(group.dailyProblem, history, {
+        modeOverride: options.modeOverride,
+        extraExcludeKeys: existingToday ? [existingToday.problem.key] : [],
+        extraExcludeLabels: existingToday
+          ? [`${existingToday.problem.problemId} (${existingToday.problem.title})`]
+          : [],
+        useAiSummary: this._config.dailyProblem.useAiProblemSummary,
+        maxStatementChars: this._config.judge.maxStatementChars,
+        timeZone: this._config.timezone,
+        nowMs,
+      })
+    }
+
+    const message = this.daily.formatDailyProblemMessage(record, group.dailyProblem, {
+      isCachedToday,
     })
-    const message = this.daily.formatDailyProblemMessage(record, group.dailyProblem)
 
     let sent = false
     if (options.push) {
       sent = await this.sendGroupMessage(groupId, message, options.botSid ?? group.botSid)
     }
-    if (options.recordHistory ?? options.push) {
-      await this.store.recordDailyProblem(groupId, record)
+
+    const shouldPersist = options.recordHistory ?? true
+    if (!isCachedToday && shouldPersist) {
+      await this.store.recordDailyProblem(groupId, record, {
+        markScheduledPush: Boolean(options.markScheduledPush),
+      })
+    } else if (options.markScheduledPush && sent) {
+      await this.store.markDailyScheduledSent(groupId, todayKey)
     }
 
+    return { record, message, sent, isCachedToday }
+  }
+
+  /**
+   * Picks an ad-hoc random problem (supporting OJ tag search & AI natural-language search)
+   * without overwriting today's pinned daily problem.
+   */
+  async pickRandomProblemForGroup(
+    groupId: string,
+    request: RandomPickRequest,
+    options: { push?: boolean; botSid?: string; nowMs?: number } = {},
+  ): Promise<{ record: RandomPickRecord; message: string; sent: boolean }> {
+    const group = this.store.getOrCreateGroup(groupId, { botSid: options.botSid })
+    const dailyHistory = this.store.getDailyHistory(groupId)
+    const randomHistory = this.store.getRecentRandomPicks(groupId)
+
+    const excludeKeys = [
+      ...dailyHistory.map((r) => r.problem.key),
+      ...randomHistory.map((r) => r.problem.key),
+    ]
+    const excludeLabels = [
+      ...dailyHistory.slice(0, 15).map((r) => `${r.problem.problemId} (${r.problem.title})`),
+      ...randomHistory.slice(0, 15).map((r) => `${r.problem.problemId} (${r.problem.title})`),
+    ]
+
+    const record = await this.daily.pickRandomProblem(request, group.dailyProblem, {
+      excludeKeys,
+      excludeLabels,
+      useAiSummary: this._config.dailyProblem.useAiProblemSummary,
+      maxStatementChars: this._config.judge.maxStatementChars,
+      nowMs: options.nowMs,
+    })
+
+    this.store.recordRandomPick(groupId, record)
+    const message = this.daily.formatRandomPickMessage(record)
+
+    let sent = false
+    if (options.push) {
+      sent = await this.sendGroupMessage(groupId, message, options.botSid ?? group.botSid)
+    }
     return { record, message, sent }
   }
 
@@ -342,7 +423,7 @@ export class LuckyAcmService extends Service {
     return { results, message }
   }
 
-  /** Selects an OJ problem (or today's daily problem) as the active AI-judging session for a group. */
+  /** Selects an OJ problem (or today's daily / latest random pick) as the active AI-judging session. */
   async selectProblemForGroup(
     groupId: string,
     targetRef: string,
@@ -351,9 +432,12 @@ export class LuckyAcmService extends Service {
     this.store.getOrCreateGroup(groupId, { botSid: selector.botSid })
     const trimmed = targetRef.trim()
 
-    let problem
+    let problem: OjProblem
     if (/^(?:daily|today|每日一题|今日一题)$/i.test(trimmed)) {
-      const latest = this.store.getLatestDailyProblem(groupId)
+      const todayKey = getZonedDateParts(Date.now(), this._config.timezone).dateKey
+      const latest =
+        this.store.getDailyProblemByDate(groupId, todayKey) ??
+        this.store.getLatestDailyProblem(groupId)
       if (!latest) {
         throw new Error('本群还没有推送过每日一题，请先发送「每日一题」或直接指定题号（如 CF1900C、P1001、abc300_d）。')
       }
@@ -363,12 +447,38 @@ export class LuckyAcmService extends Service {
         problem = await this.problems
           .fetchProblemByRef(latest.problem.url || latest.problem.problemId, { fetchStatement: true })
           .catch(() => latest.problem)
+        if (latest.aiSummary && !problem.statementSummary) {
+          problem.statementSummary = latest.aiSummary
+          problem.summarySource = latest.summarySource
+        }
       } else {
         problem = latest.problem
+      }
+    } else if (/^(?:random|pick|last|随机题|上一题|推题)$/i.test(trimmed)) {
+      const latestRandom = this.store.getLatestRandomPick(groupId)
+      if (!latestRandom) {
+        throw new Error('本群近期还没有使用过「随机推题」，请先发送「随机推题」或直接指定题号。')
+      }
+      problem = latestRandom.problem
+      if (!problem.statement && (problem.url || problem.problemId)) {
+        const fetched = await this.problems
+          .fetchProblemByRef(problem.url || problem.problemId, { fetchStatement: true })
+          .catch(() => problem)
+        if (latestRandom.aiSummary && !fetched.statementSummary) {
+          fetched.statementSummary = latestRandom.aiSummary
+          fetched.summarySource = latestRandom.summarySource
+        }
+        problem = fetched
       }
     } else {
       problem = await this.problems.fetchProblemByRef(trimmed, { fetchStatement: true })
     }
+
+    // Generate or reuse complete AI problem summary (with data bounds & constraints)
+    const summarized = await this.summarizer.summarize(problem, {
+      useAi: this._config.dailyProblem.useAiProblemSummary,
+      maxStatementChars: this._config.judge.maxStatementChars,
+    })
 
     const session: ActiveJudgeSession = {
       problem,
@@ -391,9 +501,9 @@ export class LuckyAcmService extends Service {
       ].filter(Boolean)
       lines.push(`限制：${limits.join(' | ')}`)
     }
-    const brief = this.problems.buildShortBrief(problem, 260)
-    if (brief) {
-      lines.push(`📄 题意摘要：${brief}`)
+    if (summarized?.summary) {
+      const label = summarized.source === 'ai' ? '📄 题意简述（AI 总结）：' : '📄 题意简述：'
+      lines.push(`${label}\n${summarized.summary}`)
     } else {
       lines.push('⚠️ 未能自动抓取到完整题面文本，AI 判定时将按题号知识辅助评估。')
     }

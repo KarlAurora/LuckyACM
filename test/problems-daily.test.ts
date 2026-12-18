@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import { AcmAiClient } from '../src/ai/client.js'
+import {
+  ProblemSummarizer,
+  buildStructuredFallbackSummary,
+} from '../src/ai/problem-summarizer.js'
 import { normalizeConfig } from '../src/config.js'
-import { DailyProblemEngine } from '../src/problems/daily.js'
+import { DailyProblemEngine, resolveRandomPickIntent } from '../src/problems/daily.js'
 import {
   OjProblemService,
   normalizeAtCoderDifficulty,
   parseAtCoderStatementHtml,
   parseProblemReference,
 } from '../src/problems/fetcher.js'
-import { expandToLuoguTagKeywords, normalizeToCfTag } from '../src/problems/tags.js'
+import { expandToLuoguTagKeywords, isKnownAlgorithmTag, normalizeToCfTag } from '../src/problems/tags.js'
 import { AcmHttpClient } from '../src/utils/http.js'
 import { createJsonResponse, createMockContext, createTextResponse } from './helpers/mock-context.js'
 
@@ -123,26 +127,36 @@ describe('Problem references, tags, OJ bank search, and DailyProblemEngine', () 
     expect(st?.samples).toEqual([{ input: '5', output: '6' }])
   })
 
-  it('supports both oj-search (with bilingual tags & dedupe) and ai-generate (with OJ verification)', async () => {
+  it('supports both oj-search and ai-generate with AI complete statement summarization', async () => {
     const { ctx } = createMockContext({
       httpRules: [
         { match: 'codeforces.com/api/problemset.problems', handler: () => createJsonResponse(SAMPLE_CF_PROBLEMSET) },
         { match: 'luogu.com.cn/problem/CF1842D', handler: () => createJsonResponse(SAMPLE_LUOGU_CF1842D) },
       ],
-      aiChat: async () => ({
-        text: JSON.stringify({
-          platform: 'codeforces',
-          problemId: 'CF1842D',
-          title: 'Tenzing and His Animal Friends',
-          url: 'https://codeforces.com/problemset/problem/1842/D',
-          rating: 1900,
-          tags: ['graphs', 'shortest paths'],
-          reason: '非常经典的图论最短路与构造结合题，适合训练区域赛银牌思维。',
-          summary: '给定带权限制图，安排动物朋友们玩耍的总时长最大化。',
-        }),
-        ai: 'agy-cli',
-        model: 'gemini-2.5-pro',
-      }),
+      aiChat: async (messages) => {
+        const sys = Array.isArray(messages) ? messages[0]?.content ?? '' : ''
+        if (sys.includes('题面精简助手')) {
+          return {
+            text: '给定 n 个点、m 条带权边的无向图，每次选择包含点 1 且不包含点 n 的点集玩耍，要求跨边限制不超过边权，最大化总时长并构造方案。\n数据范围：1 ≤ n ≤ 100，0 ≤ m ≤ n(n-1)/2，边权 ≤ 10^9；时间 1s，空间 256MB。',
+            ai: 'agy-cli',
+            model: 'gemini-2.5-pro',
+          }
+        }
+        return {
+          text: JSON.stringify({
+            platform: 'codeforces',
+            problemId: 'CF1842D',
+            title: 'Tenzing and His Animal Friends',
+            url: 'https://codeforces.com/problemset/problem/1842/D',
+            rating: 1900,
+            tags: ['graphs', 'shortest paths'],
+            reason: '非常经典的图论最短路与构造结合题，适合训练区域赛银牌思维。',
+            summary: '给定带权限制图，安排动物朋友们玩耍的总时长最大化。',
+          }),
+          ai: 'agy-cli',
+          model: 'gemini-2.5-pro',
+        }
+      },
     })
 
     const cfg = normalizeConfig()
@@ -150,9 +164,10 @@ describe('Problem references, tags, OJ bank search, and DailyProblemEngine', () 
     const problemSvc = new OjProblemService(http, () => cfg, undefined, () => 0.1)
     const aiClient = new AcmAiClient(http, () => cfg.ai)
     aiClient.attachAiProvider((ctx as any).ai)
-    const daily = new DailyProblemEngine(problemSvc, aiClient)
+    const summarizer = new ProblemSummarizer(aiClient, problemSvc)
+    const daily = new DailyProblemEngine(problemSvc, aiClient, summarizer)
 
-    // 1. OJ search mode: Chinese tag "图论" + rating 1500..2000 -> matches CF1842D
+    // 1. OJ search mode: Chinese tag "图论" + rating 1500..2000 -> matches CF1842D and summarizes via AI
     const ojRecord = await daily.generateForGroup(
       {
         enabled: true,
@@ -173,10 +188,11 @@ describe('Problem references, tags, OJ bank search, and DailyProblemEngine', () 
     )
     expect(ojRecord.mode).toBe('oj-search')
     expect(ojRecord.problem.problemId).toBe('CF1842D')
-    expect(ojRecord.aiSummary).toContain('无向带权图')
-    expect(daily.formatDailyProblemMessage(ojRecord)).toContain('OJ 题库随机')
+    expect(ojRecord.summarySource).toBe('ai')
+    expect(ojRecord.aiSummary).toContain('数据范围：1 ≤ n ≤ 100')
+    expect(daily.formatDailyProblemMessage(ojRecord)).toContain('题意简述（AI 总结）')
 
-    // 2. AI generation mode: calls ctx.ai and cross-verifies CF1842D against live OJ!
+    // 2. AI generation mode: calls ctx.ai, verifies CF1842D against live OJ, and reuses cached AI summary
     const aiRecord = await daily.generateForGroup(
       {
         enabled: true,
@@ -198,8 +214,70 @@ describe('Problem references, tags, OJ bank search, and DailyProblemEngine', () 
     expect(aiRecord.mode).toBe('ai-generate')
     expect(aiRecord.verified).toBe(true)
     expect(aiRecord.problem.problemId).toBe('CF1842D')
-    expect(aiRecord.aiReason).toContain('最短路与构造')
+    expect(aiRecord.aiSummary).toContain('数据范围：1 ≤ n ≤ 100')
     expect(daily.formatDailyProblemMessage(aiRecord)).toContain('AI 定制出题（已核验原题）')
+  })
+
+  it('auto-routes random pick between OJ tag search and AI natural-language search and preserves constraints in fallback', async () => {
+    expect(isKnownAlgorithmTag('动态规划')).toBe(true)
+    expect(isKnownAlgorithmTag('反悔贪心')).toBe(false)
+
+    const defaultDaily = {
+      enabled: true,
+      pushTime: '09:00',
+      mode: 'oj-search' as const,
+      source: 'codeforces' as const,
+      tags: ['dp'],
+      tagMatchMode: 'any' as const,
+      ratingMin: 1400,
+      ratingMax: 1900,
+      luoguDifficultyMin: 3,
+      luoguDifficultyMax: 5,
+      aiRequirement: 'DP',
+      includeBrief: true,
+    }
+
+    const tagIntent = resolveRandomPickIntent({ query: 'cf 图论 1600-2000' }, defaultDaily)
+    expect(tagIntent.resolvedMode).toBe('oj-tag')
+    expect(tagIntent.source).toBe('codeforces')
+    expect(tagIntent.tags).toEqual(['图论'])
+    expect(tagIntent.ratingMin).toBe(1600)
+    expect(tagIntent.ratingMax).toBe(2000)
+
+    const lgIntent = resolveRandomPickIntent({ query: '洛谷 线段树 提高+' }, defaultDaily)
+    expect(lgIntent.resolvedMode).toBe('oj-tag')
+    expect(lgIntent.source).toBe('luogu')
+    expect(lgIntent.luoguDifficultyMin).toBe(5)
+    expect(lgIntent.luoguDifficultyMax).toBe(5)
+
+    const nlIntent = resolveRandomPickIntent(
+      { query: '一道适合区域赛银牌的反悔贪心结合思维题' },
+      defaultDaily,
+    )
+    expect(nlIntent.resolvedMode).toBe('ai-nl')
+
+    // Fallback summary preserves data constraints and limits instead of chopping at 220 chars
+    const fallback = buildStructuredFallbackSummary({
+      key: 'codeforces:999z',
+      platform: 'codeforces',
+      problemId: 'CF999Z',
+      title: 'Long Problem',
+      url: 'https://codeforces.com/problemset/problem/999/Z',
+      tags: [],
+      statement: {
+        title: 'Long Problem',
+        timeLimit: '2s',
+        memoryLimit: '512 MB',
+        description: '给定一个长度为 n 的数组，支持单点修改与区间查询，输出答案对 998244353 取模的结果。',
+        inputFormat: '第一行输入两个整数 n, q (1 <= n, q <= 2*10^5)。',
+        samples: [],
+        hint: '保证所有测试点的 ∑n <= 5*10^5。',
+        sourceLabel: 'Luogu',
+      },
+    })
+    expect(fallback).toContain('1 <= n, q <= 2*10^5')
+    expect(fallback).toContain('∑n <= 5*10^5')
+    expect(fallback).toContain('时间 2s | 空间 512 MB')
   })
 
   it('searches Luogu problems using dynamically resolved Chinese tag IDs', async () => {

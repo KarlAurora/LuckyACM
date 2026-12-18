@@ -9,6 +9,7 @@ import type {
   JudgeAttempt,
   LogEntry,
   PluginLogger,
+  RandomPickRecord,
 } from '../types.js'
 import { atomicWriteJson, readJsonFileSafely } from '../utils/storage.js'
 import { formatErrorMessage } from '../utils/text.js'
@@ -43,6 +44,7 @@ function sanitizePlatforms(platforms: ContestPlatform[]): ContestPlatform[] {
 export class AcmStateStore {
   private readonly groups = new Map<string, GroupAcmSettings>()
   private readonly dailyHistory = new Map<string, DailyProblemRecord[]>()
+  private readonly randomHistory = new Map<string, RandomPickRecord[]>()
   private readonly judgeSessions = new Map<string, ActiveJudgeSession>()
   private readonly logs: LogEntry[] = []
   private dataDir: string | null = null
@@ -526,18 +528,39 @@ export class AcmStateStore {
     }
   }
 
-  async recordDailyProblem(groupId: string, record: DailyProblemRecord): Promise<void> {
+  async recordDailyProblem(
+    groupId: string,
+    record: DailyProblemRecord,
+    options: { markScheduledPush?: boolean } = {},
+  ): Promise<void> {
     const group = this.getOrCreateGroup(groupId)
-    group.dailyProblem.lastPushedDate = record.dateKey
+    if (options.markScheduledPush) {
+      group.dailyProblem.lastPushedDate = record.dateKey
+    }
     group.updatedAtMs = Date.now()
 
     const list = this.dailyHistory.get(groupId) ?? []
+    const existingIdx = list.findIndex((item) => item.dateKey === record.dateKey)
+    if (existingIdx >= 0) {
+      list.splice(existingIdx, 1)
+    }
     list.unshift(record)
     const maxLen = this.getConfig().dailyProblem.historyLimit
     if (list.length > maxLen) list.length = maxLen
     this.dailyHistory.set(groupId, list)
 
     await Promise.all([this.persistGroups(), this.persistHistory()])
+  }
+
+  async markDailyScheduledSent(groupId: string, dateKey: string): Promise<void> {
+    const group = this.getOrCreateGroup(groupId)
+    group.dailyProblem.lastPushedDate = dateKey
+    group.updatedAtMs = Date.now()
+    await this.persistGroups()
+  }
+
+  getDailyProblemByDate(groupId: string, dateKey: string): DailyProblemRecord | undefined {
+    return this.dailyHistory.get(groupId)?.find((item) => item.dateKey === dateKey)
   }
 
   getDailyHistory(groupId: string): DailyProblemRecord[] {
@@ -551,6 +574,21 @@ export class AcmStateStore {
   async clearDailyHistory(groupId: string): Promise<void> {
     this.dailyHistory.delete(groupId)
     await this.persistHistory()
+  }
+
+  recordRandomPick(groupId: string, record: RandomPickRecord): void {
+    const list = this.randomHistory.get(groupId) ?? []
+    list.unshift(record)
+    if (list.length > 40) list.length = 40
+    this.randomHistory.set(groupId, list)
+  }
+
+  getRecentRandomPicks(groupId: string): RandomPickRecord[] {
+    return this.randomHistory.get(groupId) ?? []
+  }
+
+  getLatestRandomPick(groupId: string): RandomPickRecord | undefined {
+    return this.randomHistory.get(groupId)?.[0]
   }
 
   getJudgeSession(groupId: string): ActiveJudgeSession | undefined {

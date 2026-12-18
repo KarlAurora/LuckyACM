@@ -152,15 +152,27 @@ export class AcmScheduler {
 
     const cfg = this.getConfig()
     try {
-      const history = this.store.getDailyHistory(group.groupId)
-      const record = await this.dailyEngine.generateForGroup(dp, history, {
-        timeZone: cfg.timezone,
-        nowMs,
-      })
+      // Reuse today's already-pinned daily problem if someone queried it earlier today
+      let record = this.store.getDailyProblemByDate(group.groupId, dateKey)
+      let isNewlyGenerated = false
+      if (!record) {
+        const history = this.store.getDailyHistory(group.groupId)
+        record = await this.dailyEngine.generateForGroup(dp, history, {
+          useAiSummary: cfg.dailyProblem.useAiProblemSummary,
+          maxStatementChars: cfg.judge.maxStatementChars,
+          timeZone: cfg.timezone,
+          nowMs,
+        })
+        isNewlyGenerated = true
+      }
       const message = this.dailyEngine.formatDailyProblemMessage(record, dp)
       const sent = await this.deliverer.sendGroupMessage(group.groupId, message, group.botSid)
       if (sent) {
-        await this.store.recordDailyProblem(group.groupId, record)
+        if (isNewlyGenerated) {
+          await this.store.recordDailyProblem(group.groupId, record, { markScheduledPush: true })
+        } else {
+          await this.store.markDailyScheduledSent(group.groupId, dateKey)
+        }
         summary.dailyProblemsSent += 1
         this.logger?.info(
           `已向群 ${group.groupId} 推送今日每日一题：${record.problem.problemId} (${record.mode})`,

@@ -8,24 +8,25 @@ import type {
 import { extractJsonObject, formatErrorMessage, truncateText } from '../utils/text.js'
 import type { OjProblemService } from '../problems/fetcher.js'
 import type { AcmAiClient } from './client.js'
+import type { ProblemSummarizer } from './problem-summarizer.js'
 
-const AI_DAILY_SYSTEM_PROMPT = `你是一位经验丰富的 ACM/ICPC 教练。请根据群组的要求推荐一道高质量的算法竞赛每日一题（优先真实存在于 Codeforces / AtCoder / 洛谷 的经典题目；若要求明确指出原创或自定义题也可以给出清晰题面）。
+const AI_PROBLEM_SYSTEM_PROMPT = `你是一位经验丰富的 ACM/ICPC 教练。请根据用户的自然语言要求推荐一道高质量的算法竞赛题目（优先真实存在于 Codeforces / AtCoder / 洛谷 的经典题目；若要求明确指出原创或自定义题也可以给出完整题面）。
 
 请严格只输出一个 JSON 对象，不要包含额外解释：
 {
   "platform": "codeforces" | "atcoder" | "luogu" | "custom",
-  "problemId": "精确题号，如 CF1900C、P1048、abc300_d（原创题可写 AI-DAILY）",
+  "problemId": "精确题号，如 CF1900C、P1048、abc300_d（原创题可写 AI-PROBLEM）",
   "title": "题目标题",
   "url": "题目链接（如 https://codeforces.com/problemset/problem/1900/C 或 https://www.luogu.com.cn/problem/P1048）",
   "rating": 1700,
   "difficultyLabel": "如 CF 1700 / 提高+/省选- / ABC E",
   "tags": ["dp", "trees"],
   "reason": "1~2 句推荐理由与训练价值（严禁剧透核心做法或转移方程）",
-  "summary": "2~4 句简明题意概括（不要包含解法）"
+  "summary": "完整精炼的中文题意简述，必须包含核心题意、输出要求与关键数据范围/时空限制（严禁剧透做法）"
 }
 
 要求：
-1. 务必避开下方列出的“近期已推送题目”。
+1. 务必避开下方列出的“近期已推送/已推荐题目”。
 2. 优先挑选你确信题号和标题真实存在的经典题目。
 3. 严禁在 reason 或 summary 中直接剧透做法、关键结论或状态设计。`
 
@@ -45,6 +46,7 @@ export interface AiGeneratedProblemOutput {
   problem: OjProblem
   aiReason?: string
   aiSummary?: string
+  summarySource?: 'ai' | 'fallback'
   verified: boolean
   usedBackend: string
 }
@@ -57,57 +59,38 @@ function normalizePlatform(raw: unknown): OjPlatform {
   return 'custom'
 }
 
-/**
- * Generates a daily problem via the AI plugin according to group requirements,
- * and cross-verifies/enriches real OJ metadata when a CF / AtCoder / Luogu ID is returned.
- */
-export async function generateDailyProblemWithAi(
+async function runAiRecommendationCore(
   aiClient: AcmAiClient,
   problemService: OjProblemService,
-  dailyConfig: GroupDailyProblemConfig,
-  recentHistory: DailyProblemRecord[],
-  logger?: PluginLogger,
+  userPrompt: string,
+  options: {
+    includeBrief: boolean
+    useAiSummary?: boolean
+    summarizer?: ProblemSummarizer
+    maxStatementChars?: number
+    logger?: PluginLogger
+  },
 ): Promise<AiGeneratedProblemOutput> {
-  const recentList = recentHistory
-    .slice(0, 25)
-    .map((r) => `${r.problem.problemId} (${r.problem.title})`)
-
-  const userLines: string[] = [
-    `出题要求：${dailyConfig.aiRequirement}`,
-  ]
-  if (dailyConfig.tags.length > 0) {
-    userLines.push(`参考标签偏好：${dailyConfig.tags.join('、')}`)
-  }
-  if (dailyConfig.source !== 'any') {
-    userLines.push(`参考平台偏好：${dailyConfig.source}`)
-  }
-  userLines.push(
-    `参考难度区间：CF/AtCoder ${dailyConfig.ratingMin}~${dailyConfig.ratingMax}，洛谷难度 ${dailyConfig.luoguDifficultyMin}~${dailyConfig.luoguDifficultyMax}`,
-  )
-  if (recentList.length > 0) {
-    userLines.push(`近期已推送题目（请勿重复）：${recentList.join('；')}`)
-  }
-
   const completion = await aiClient.complete(
     [
-      { role: 'system', content: AI_DAILY_SYSTEM_PROMPT },
-      { role: 'user', content: userLines.join('\n') },
+      { role: 'system', content: AI_PROBLEM_SYSTEM_PROMPT },
+      { role: 'user', content: userPrompt },
     ],
-    { temperature: 0.7, maxTokens: 1200 },
+    { temperature: 0.7, maxTokens: 1400 },
   )
 
   const parsed = extractJsonObject<RawAiProblemJson>(completion.text)
   if (!parsed || (!parsed.problemId && !parsed.title)) {
-    throw new Error('AI 插件返回的每日一题内容格式无法解析为题目 JSON')
+    throw new Error('AI 插件返回的题目内容格式无法解析为题目 JSON')
   }
 
   const aiReason =
     typeof parsed.reason === 'string' && parsed.reason.trim()
-      ? truncateText(parsed.reason.trim(), 300)
+      ? truncateText(parsed.reason.trim(), 320)
       : undefined
-  const aiSummary =
+  const modelSummary =
     typeof parsed.summary === 'string' && parsed.summary.trim()
-      ? truncateText(parsed.summary.trim(), 500)
+      ? parsed.summary.trim()
       : undefined
 
   // Cross-verify against live OJ when AI gives a CF / AtCoder / Luogu reference
@@ -120,23 +103,48 @@ export async function generateDailyProblemWithAi(
   if (refCandidate && declaredPlatform !== 'custom') {
     try {
       const realProblem = await problemService.fetchProblemByRef(refCandidate, {
-        fetchStatement: dailyConfig.includeBrief,
+        fetchStatement: options.includeBrief,
       })
+
+      let finalSummary = modelSummary
+      let summarySource: 'ai' | 'fallback' | undefined = modelSummary ? 'ai' : undefined
+
+      // Prefer summarizing directly from the REAL fetched OJ statement so data bounds are 100% accurate!
+      if (options.includeBrief && realProblem.statement && options.summarizer) {
+        const summarized = await options.summarizer.summarize(realProblem, {
+          useAi: options.useAiSummary ?? true,
+          maxStatementChars: options.maxStatementChars,
+        })
+        if (summarized) {
+          finalSummary = summarized.summary
+          summarySource = summarized.source
+        }
+      } else if (options.includeBrief && !finalSummary) {
+        finalSummary = problemService.buildShortBrief(realProblem)
+        if (finalSummary) summarySource = 'fallback'
+      }
+
+      if (finalSummary) {
+        realProblem.statementSummary = finalSummary
+        realProblem.summarySource = summarySource
+      }
+
       return {
         problem: realProblem,
         aiReason,
-        aiSummary: aiSummary ?? problemService.buildShortBrief(realProblem),
+        aiSummary: finalSummary,
+        summarySource,
         verified: true,
         usedBackend: completion.backendLabel,
       }
     } catch (err) {
-      logger?.debug(
+      options.logger?.debug(
         `AI 推荐题号在线核验未命中 (${refCandidate})，使用 AI 返回信息：${formatErrorMessage(err)}`,
       )
     }
   }
 
-  const problemId = (parsed.problemId ?? 'AI-DAILY').trim()
+  const problemId = (parsed.problemId ?? 'AI-PROBLEM').trim()
   const title = (parsed.title ?? problemId).trim()
   const url =
     typeof parsed.url === 'string' && /^https?:\/\//i.test(parsed.url.trim())
@@ -159,11 +167,13 @@ export async function generateDailyProblemWithAi(
       ? { difficultyLabel: parsed.difficultyLabel.trim() }
       : {}),
     tags,
-    ...(aiSummary
+    ...(modelSummary
       ? {
+          statementSummary: modelSummary,
+          summarySource: 'ai' as const,
           statement: {
             title,
-            description: aiSummary,
+            description: modelSummary,
             samples: [],
             sourceLabel: 'AI Recommendation',
           },
@@ -174,8 +184,88 @@ export async function generateDailyProblemWithAi(
   return {
     problem: fallbackProblem,
     aiReason,
-    aiSummary,
+    aiSummary: modelSummary,
+    summarySource: modelSummary ? 'ai' : undefined,
     verified: false,
     usedBackend: completion.backendLabel,
   }
+}
+
+/**
+ * Generates a daily problem via the AI plugin according to group requirements,
+ * cross-verifies real OJ metadata, and summarizes from the real statement when available.
+ */
+export async function generateDailyProblemWithAi(
+  aiClient: AcmAiClient,
+  problemService: OjProblemService,
+  dailyConfig: GroupDailyProblemConfig,
+  recentHistory: DailyProblemRecord[],
+  options: {
+    summarizer?: ProblemSummarizer
+    useAiSummary?: boolean
+    maxStatementChars?: number
+    excludeLabels?: string[]
+    logger?: PluginLogger
+  } = {},
+): Promise<AiGeneratedProblemOutput> {
+  const recentList = [
+    ...recentHistory.slice(0, 25).map((r) => `${r.problem.problemId} (${r.problem.title})`),
+    ...(options.excludeLabels ?? []),
+  ]
+
+  const userLines: string[] = [`出题要求：${dailyConfig.aiRequirement}`]
+  if (dailyConfig.tags.length > 0) {
+    userLines.push(`参考标签偏好：${dailyConfig.tags.join('、')}`)
+  }
+  if (dailyConfig.source !== 'any') {
+    userLines.push(`参考平台偏好：${dailyConfig.source}`)
+  }
+  userLines.push(
+    `参考难度区间：CF/AtCoder ${dailyConfig.ratingMin}~${dailyConfig.ratingMax}，洛谷难度 ${dailyConfig.luoguDifficultyMin}~${dailyConfig.luoguDifficultyMax}`,
+  )
+  if (recentList.length > 0) {
+    userLines.push(`近期已推送题目（请勿重复）：${[...new Set(recentList)].join('；')}`)
+  }
+
+  return runAiRecommendationCore(aiClient, problemService, userLines.join('\n'), {
+    includeBrief: dailyConfig.includeBrief,
+    useAiSummary: options.useAiSummary,
+    summarizer: options.summarizer,
+    maxStatementChars: options.maxStatementChars,
+    logger: options.logger,
+  })
+}
+
+/**
+ * Recommends a random problem matching a user's natural-language search query via AI,
+ * cross-verifying against live OJ and summarizing the full statement with data bounds.
+ */
+export async function recommendProblemByNaturalLanguage(
+  aiClient: AcmAiClient,
+  problemService: OjProblemService,
+  naturalQuery: string,
+  options: {
+    sourceHint?: string
+    excludeLabels?: string[]
+    includeBrief?: boolean
+    useAiSummary?: boolean
+    summarizer?: ProblemSummarizer
+    maxStatementChars?: number
+    logger?: PluginLogger
+  } = {},
+): Promise<AiGeneratedProblemOutput> {
+  const lines = [`用户自然语言找题需求：${naturalQuery.trim()}`]
+  if (options.sourceHint && options.sourceHint !== 'any') {
+    lines.push(`指定 OJ 平台偏好：${options.sourceHint}`)
+  }
+  if (options.excludeLabels && options.excludeLabels.length > 0) {
+    lines.push(`近期已推过的题目（请避开）：${options.excludeLabels.slice(0, 30).join('；')}`)
+  }
+  return runAiRecommendationCore(aiClient, problemService, lines.join('\n'), {
+    includeBrief: options.includeBrief ?? true,
+    useAiSummary: options.useAiSummary,
+    summarizer: options.summarizer,
+    maxStatementChars: options.maxStatementChars,
+    logger: options.logger,
+  })
 }

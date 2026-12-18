@@ -141,6 +141,9 @@ export interface OjProblem {
   tags: string[]
   solvedCount?: number
   statement?: ProblemStatement
+  /** Cached complete problem brief (AI-summarized or structured fallback) including constraints. */
+  statementSummary?: string
+  summarySource?: 'ai' | 'fallback'
 }
 
 export type DailyProblemMode = 'oj-search' | 'ai-generate'
@@ -154,6 +157,34 @@ export interface DailyProblemRecord {
   problem: OjProblem
   aiReason?: string
   aiSummary?: string
+  summarySource?: 'ai' | 'fallback'
+  verified?: boolean
+  usedBackend?: string
+}
+
+export type RandomPickMode = 'auto' | 'oj-tag' | 'ai-nl'
+
+export interface RandomPickRequest {
+  query?: string
+  mode?: RandomPickMode
+  source?: DailyProblemSource
+  tags?: string[]
+  tagMatchMode?: TagMatchMode
+  ratingMin?: number
+  ratingMax?: number
+  luoguDifficultyMin?: number
+  luoguDifficultyMax?: number
+  includeBrief?: boolean
+}
+
+export interface RandomPickRecord {
+  pickedAtMs: number
+  mode: 'oj-tag' | 'ai-nl'
+  queryLabel: string
+  problem: OjProblem
+  aiReason?: string
+  aiSummary?: string
+  summarySource?: 'ai' | 'fallback'
   verified?: boolean
   usedBackend?: string
 }
