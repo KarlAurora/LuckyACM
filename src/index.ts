@@ -39,15 +39,25 @@ export function apply(
 ): LuckyAcmService {
   const service = new LuckyAcmService(ctx, rawConfig, options)
 
-  // Initialize persistent storage if `ctx.storage` is available
-  ctx.inject(['storage'], (subCtx) => {
-    void subCtx.storage
+  // Initialize persistent storage: LLBot 9.x attaches `ctx.storage` directly on `ctx`
+  // (not as a Cordis `provide('storage')` service), so check it directly first.
+  const initStorage = (storage: Context['storage']) => {
+    void storage
       .dir('global')
       .then((dir) => service.attachStorageDir(dir))
       .catch((err) => {
         service.logger.warn(`初始化持久化目录失败：${formatErrorMessage(err)}`)
       })
-  })
+  }
+  if (ctx.storage && typeof ctx.storage.dir === 'function') {
+    initStorage(ctx.storage)
+  } else {
+    ctx.inject(['storage'], (subCtx) => {
+      if (subCtx.storage && typeof subCtx.storage.dir === 'function') {
+        initStorage(subCtx.storage)
+      }
+    })
+  }
 
   // Dynamically bind LuckyGemini (`AgyAiProviderService`) or `@luckylillia/plugin-aiprovider`
   ctx.inject(['ai'], (subCtx) => {

@@ -26,13 +26,17 @@ const JUDGE_SYSTEM_PROMPT = `你是一位严谨、专业的 ACM/ICPC 区域赛�
   "issues": ["存在的问题、漏洞或边界提醒（AC 可为空数组）"],
   "counterexample": "若为 WA/PARTIAL 且可构造小规模反例，给出具体反例；否则留空字符串",
   "hint": "若非 AC，给出 1~2 句启发式改进提示（不要直接贴完整代码）；若 AC 可留空或给一句进阶思考"
-}`
+}
+
+执行要求：
+- 思考保持精炼聚焦，快速完成关键正确性与复杂度核验后直接输出上述 JSON，不要输出多余文字。`
 
 const HINT_SYSTEM_PROMPT = `你是一位 ACM/ICPC 教练。请针对给定题目给出温和的启发式提示（中文，3~5 句话以内），严禁直接给出完整代码或一次性剧透最终全部转移方程。
 级别说明：
 - Level 1：只点出切入观察点或性质，不直接说具体数据结构/模型名称；
 - Level 2：点明核心算法模型或问题转化思路；
-- Level 3：给出关键状态定义/子问题拆分方向与复杂度目标，但仍保留实现空间。`
+- Level 3：给出关键状态定义/子问题拆分方向与复杂度目标，但仍保留实现空间。
+执行要求：若已给出完整题面，严禁调用联网搜索或任何外部工具，直接输出简洁提示。`
 
 interface RawJudgeJson {
   verdict?: string
@@ -97,9 +101,13 @@ export async function judgeSolutionApproach(
     includeTags: options.includeTags,
   })
 
+  const toolRule = problem.statement
+    ? '注意：题面原文已完整给出，严禁调用联网搜索或任何外部工具，请直接基于给定题面快速完成判定。'
+    : '注意：若确需核对题面，最多调用 1 次联网搜索，严禁反复多轮检索。'
+
   const completion = await aiClient.complete(
     [
-      { role: 'system', content: JUDGE_SYSTEM_PROMPT },
+      { role: 'system', content: `${JUDGE_SYSTEM_PROMPT}\n- ${toolRule}` },
       {
         role: 'user',
         content: [

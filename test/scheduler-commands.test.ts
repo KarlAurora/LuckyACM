@@ -252,6 +252,7 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
 
   it('loads cleanly on real Cordis 4 Context, registers ctx.acm, validates Config schema, and disposes cleanly', async () => {
     const root = new Context()
+    const directStorageDir = makeTempDir()
     const harness = createMockContext({
       aiChat: async () => ({ text: 'ok', ai: 'agy-cli', model: 'gemini-2.5-pro' }),
     })
@@ -263,6 +264,8 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     root.provide('timer', (harness.ctx as any).timer)
     root.provide('ai', (harness.ctx as any).ai)
     root.provide('webuiServer', (harness.ctx as any).webuiServer)
+    // LLBot 9.x attaches `ctx.storage` directly on ctx without Cordis `provide('storage')`
+    ;(root as any).storage = { dir: async () => directStorageDir }
     ;(root as any).command = harness.ctx.command
     const noopLogger = Object.assign(() => ({ debug() {}, info() {}, warn() {}, error() {} }), {
       debug() {},
@@ -275,12 +278,14 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     const validatedConfig = acmPlugin.Config({})
     expect(validatedConfig.enabled).toBe(true)
     expect(validatedConfig.timezone).toBe('Asia/Shanghai')
+    expect(validatedConfig.ai.timeoutMs).toBe(120_000)
 
     const fork = root.plugin(acmPlugin as any, validatedConfig)
-    await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 20))
 
     expect((root as any).acm).toBeDefined()
     expect((root as any).acm.ai.hasLlbotAi).toBe(true)
+    expect((root as any).acm.store.getDataDir()).toBe(directStorageDir)
     expect(harness.commands.has('今日比赛')).toBe(true)
     expect(harness.commands.has('查榜')).toBe(true)
     expect(harness.commands.has('每日一题')).toBe(true)

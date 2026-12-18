@@ -31,17 +31,37 @@ function resolveChatCompletionsUrl(baseUrl: string): string {
   return `${trimmed}/chat/completions`
 }
 
+const PROVIDER_TIMEOUT_GRACE_MS = 3000
+
+function isTimeoutFailure(err: unknown, message: string): boolean {
+  if (err && typeof err === 'object' && 'kind' in err && (err as { kind?: unknown }).kind === 'timeout') {
+    return true
+  }
+  return /timed?\s*out|超时/i.test(message)
+}
+
 async function runWithAbortTimeout<T>(
   timeoutMs: number,
   timeoutMessage: string,
   fn: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs)
+  const timeoutError = new Error(timeoutMessage)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(timeoutError)
+      reject(timeoutError)
+    }, timeoutMs)
+    timer.unref?.()
+  })
+  const taskPromise = Promise.resolve().then(() => fn(controller.signal))
+  // Suppress unhandled rejection if the underlying provider rejects after our timeout already won
+  taskPromise.catch(() => {})
   try {
-    return await fn(controller.signal)
+    return await Promise.race([taskPromise, timeoutPromise])
   } finally {
-    clearTimeout(timer)
+    if (timer) clearTimeout(timer)
   }
 }
 
@@ -144,9 +164,18 @@ export class AcmAiClient {
         const provider = this.aiProvider
         const selectedAi = cfg.aiModel.ai.trim() || undefined
         const selectedModel = cfg.aiModel.model.trim() || undefined
+        const services = this.listLlbotAiServices()
+        const resolvedAi = selectedAi || provider.defaultName?.() || services[0]?.name || 'ctx.ai'
+        const matchedService = services.find((s) => s.name === resolvedAi) ?? services[0]
+        const resolvedModel =
+          selectedModel || matchedService?.model || matchedService?.models?.[0] || '默认模型'
+        // Give providers that natively enforce `options.timeout` (such as LuckyGemini's AgyDriver)
+        // a brief grace window so they can terminate cleanly and record timeout metrics before aborting.
+        const abortTimeoutMs = timeoutMs >= 5000 ? timeoutMs + PROVIDER_TIMEOUT_GRACE_MS : timeoutMs
+        const startedAtMs = Date.now()
         try {
           const res = await runWithAbortTimeout(
-            timeoutMs,
+            abortTimeoutMs,
             `LLBot ctx.ai 请求超时（>${timeoutMs}ms）`,
             (signal) =>
               provider.chat(messages, {
@@ -158,15 +187,31 @@ export class AcmAiClient {
                 signal,
               }),
           )
+          const elapsedMs = Date.now() - startedAtMs
           const text = (res.text ?? '').trim()
           if (text) {
             const label = `llbot-ai:${res.ai || selectedAi || 'default'}${res.model ? `/${res.model}` : ''}`
+            this.logger?.debug(
+              `ctx.ai 调用成功 (service=${res.ai || resolvedAi}, model=${res.model || resolvedModel}, elapsed=${elapsedMs}ms)`,
+            )
             return { text, backendLabel: label, model: res.model }
           }
           llbotError = 'LLBot AI 服务返回空响应'
+          this.logger?.warn(
+            `ctx.ai 返回空响应 (service=${resolvedAi}, model=${resolvedModel}, elapsed=${elapsedMs}ms)`,
+          )
         } catch (err) {
-          llbotError = formatErrorMessage(err)
-          this.logger?.warn(`ctx.ai 调用失败：${llbotError}`)
+          const elapsedMs = Date.now() - startedAtMs
+          const rawErr = formatErrorMessage(err)
+          if (isTimeoutFailure(err, rawErr)) {
+            const elapsedSec = (elapsedMs / 1000).toFixed(1)
+            llbotError = `LLBot ctx.ai 请求超时（>${timeoutMs}ms，模型 ${resolvedModel}，耗时 ${elapsedSec}s；可在插件设置中调大 ai.timeoutMs 或改用更快的模型）`
+          } else {
+            llbotError = rawErr
+          }
+          this.logger?.warn(
+            `ctx.ai 调用失败 (service=${resolvedAi}, model=${resolvedModel}, elapsed=${elapsedMs}ms, timeout=${timeoutMs}ms)：${rawErr}`,
+          )
         }
       } else {
         llbotError = '未检测到 LuckyGemini / LLBot AI 服务 (ctx.ai)'

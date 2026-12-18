@@ -207,4 +207,62 @@ describe('AI client, NL config parser, and AI solution judge', () => {
     expect(hint.text).toContain('分开独立考虑')
     expect(callCount).toBe(3)
   })
+
+  it('defaults ai.timeoutMs to 120000ms and handles both native provider timeout and hung signal-ignoring providers', async () => {
+    const defaultCfg = normalizeConfig()
+    expect(defaultCfg.ai.timeoutMs).toBe(120_000)
+
+    const maxedCfg = normalizeConfig({ ai: { ...defaultCfg.ai, timeoutMs: 999_999 } })
+    expect(maxedCfg.ai.timeoutMs).toBe(300_000)
+
+    // Case 1: provider natively rejects with timeout error (e.g., LuckyGemini AgyDriver)
+    let seenTimeoutArg: number | undefined
+    const nativeTimeoutCtx = createMockContext({
+      aiChat: async (_messages, opts) => {
+        seenTimeoutArg = opts?.timeout
+        const err = Object.assign(new Error('agy-cli timed out before finishing the turn'), {
+          kind: 'timeout',
+        })
+        throw err
+      },
+    })
+    const http1 = new AcmHttpClient(nativeTimeoutCtx.ctx.http, () => defaultCfg.http)
+    const warnings: string[] = []
+    const client1 = new AcmAiClient(http1, () => defaultCfg.ai, {
+      debug() {},
+      info() {},
+      warn(m) {
+        warnings.push(m)
+      },
+      error() {},
+    })
+    client1.attachAiProvider((nativeTimeoutCtx.ctx as any).ai)
+
+    await expect(client1.complete([{ role: 'user', content: 'test' }])).rejects.toThrow(
+      /LLBot ctx\.ai 请求超时（>120000ms，模型 gemini-2\.5-pro/,
+    )
+    expect(seenTimeoutArg).toBe(120_000)
+    expect(warnings.some((w) => w.includes('model=gemini-2.5-pro') && w.includes('timeout=120000ms'))).toBe(
+      true,
+    )
+
+    // Case 2: provider hangs and ignores both options.timeout and signal — Promise.race still settles cleanly
+    let aborted = false
+    const hungCtx = createMockContext({
+      aiChat: async (_messages, opts) => {
+        opts?.signal?.addEventListener('abort', () => {
+          aborted = true
+        })
+        return new Promise(() => {})
+      },
+    })
+    const http2 = new AcmHttpClient(hungCtx.ctx.http, () => defaultCfg.http)
+    const client2 = new AcmAiClient(http2, () => defaultCfg.ai)
+    client2.attachAiProvider((hungCtx.ctx as any).ai)
+
+    await expect(
+      client2.complete([{ role: 'user', content: 'test' }], { timeoutMs: 30 }),
+    ).rejects.toThrow(/LLBot ctx\.ai 请求超时（>30ms/)
+    expect(aborted).toBe(true)
+  })
 })

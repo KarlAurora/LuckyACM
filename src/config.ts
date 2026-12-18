@@ -306,9 +306,9 @@ export const Config: Schema<PluginConfig> = Schema.object({
       .description('AI 最大输出 Token 数'),
     timeoutMs: Schema.number()
       .min(5000)
-      .max(180000)
-      .default(45000)
-      .description('AI 单次请求超时毫秒数（agy-cli 或推理模型建议 45000ms 以上）'),
+      .max(300000)
+      .default(120000)
+      .description('AI 单次请求超时毫秒数（agy-cli 与高推理模型建议 120000ms 以上，与 LuckyGemini 默认超时对齐）'),
   }).description('AI 插件与模型接入设置'),
 
   http: Schema.object({
@@ -473,7 +473,7 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
         typeof aiRaw.model === 'string' && aiRaw.model.trim() ? aiRaw.model.trim() : 'gpt-4o-mini',
       temperature: clampFloat(aiRaw.temperature, 0.3, 0, 1.5),
       maxTokens: clampInt(aiRaw.maxTokens, 1800, 256, 8192),
-      timeoutMs: clampInt(aiRaw.timeoutMs, 45000, 5000, 180000),
+      timeoutMs: clampInt(aiRaw.timeoutMs, 120000, 5000, 300000),
     },
     http: {
       timeoutMs: clampInt(httpRaw.timeoutMs, 15000, 3000, 60000),
