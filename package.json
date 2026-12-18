@@ -1,0 +1,93 @@
+{
+  "name": "luckylillia-plugin-acm",
+  "version": "0.1.0",
+  "description": "ACM/ICPC/CCPC 竞赛日程提醒、实时外榜查榜、每日一题推送（OJ题库/AI出题与群聊AI配置）及 AI 做法判定的 LuckyLilliaBot 插件",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "webui",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "luckylillia-plugin",
+    "luckylillia",
+    "llbot",
+    "acm",
+    "icpc",
+    "ccpc",
+    "codeforces",
+    "atcoder",
+    "xcpcio",
+    "oj"
+  ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "dev": "tsc -p . --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build",
+    "deploy:local": "node scripts/deploy-local-llbot.mjs",
+    "pack:plugin": "node scripts/pack-plugin.mjs"
+  },
+  "peerDependencies": {
+    "@luckylillia-dev/plugin-sdk": "^1.2.0"
+  },
+  "devDependencies": {
+    "@cordisjs/plugin-timer": "^1.1.4",
+    "@luckylillia-dev/plugin-sdk": "^1.2.0",
+    "@satorijs/element": "^3.2.0",
+    "@satorijs/protocol": "^1.7.0",
+    "@types/node": "^24.12.0",
+    "cordis": "4.0.0-rc.11",
+    "schemastery": "^3.18.0",
+    "typescript": "^5.8.3",
+    "vitest": "^4.1.11"
+  },
+  "llbot": {
+    "title": {
+      "zh": "LuckyACM · ACM 竞赛助手",
+      "en": "LuckyACM"
+    },
+    "description": {
+      "zh": "每日定时推送在线比赛日程（CF/AtCoder/牛客/洛谷）、实时抓取 ICPC/CCPC 外榜查排名、支持 OJ 搜题与 AI 出题及群聊 AI 配置的每日一题，以及选定 OJ 题目由 AI 判定成员做法正确性。",
+      "en": "Daily online contest reminders (Codeforces/AtCoder/NowCoder/Luogu), live ICPC/CCPC XCPCIO scoreboard queries, daily problem push with OJ search or AI generation & conversational AI config, and AI solution approach judging."
+    },
+    "category": "tool",
+    "icon": "trophy",
+    "webui": "webui/index.js",
+    "details": "README.md",
+    "service": {
+      "required": [
+        "bots",
+        "commands",
+        "http",
+        "timer"
+      ],
+      "optional": [
+        "ai",
+        "storage",
+        "webuiServer"
+      ],
+      "implements": [
+        "acm"
+      ],
+      "labels": {
+        "acm": "LuckyACM 竞赛助手服务"
+      }
+    }
+  }
+}

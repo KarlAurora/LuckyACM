@@ -1,0 +1,287 @@
+import type { Context } from '@luckylillia-dev/plugin-sdk'
+import type { LuckyAcmService } from './service.js'
+import type { ContestPlatform, DailyProblemMode, GroupConfigPatch } from './types.js'
+import { formatErrorMessage } from './utils/text.js'
+
+export const WEBUI_API_PREFIX = '/api/lucky-acm'
+
+function ok(data: unknown, status = 200): Response {
+  return Response.json({ success: true, data }, { status })
+}
+
+function fail(message: string, status = 400): Response {
+  return Response.json({ success: false, message }, { status })
+}
+
+async function readJsonBody<T>(
+  request: Request,
+): Promise<{ isOk: true; value: T } | { isOk: false; response: Response }> {
+  try {
+    const text = await request.text()
+    if (!text.trim()) return { isOk: true, value: {} as T }
+    const parsed: unknown = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { isOk: false, response: fail('请求体必须为 JSON 对象', 400) }
+    }
+    return { isOk: true, value: parsed as T }
+  } catch {
+    return { isOk: false, response: fail('无效的 JSON 请求体', 400) }
+  }
+}
+
+function extractSubPath(pathname: string): string {
+  const idx = pathname.indexOf(WEBUI_API_PREFIX)
+  if (idx < 0) return pathname
+  return pathname.slice(idx + WEBUI_API_PREFIX.length) || '/'
+}
+
+/** Builds the authenticated Fetch API handler for LuckyACM's WebUI console routes. */
+export function createWebUIApiHandler(service: LuckyAcmService) {
+  const routes: Record<string, (request: Request, url: URL) => Response | Promise<Response>> = {
+    'GET /status': () => ok(service.getStatusSnapshot()),
+
+    'GET /groups': () => {
+      const groups = service.store.listGroups().map((group) => ({
+        ...group,
+        dailyHistory: service.store.getDailyHistory(group.groupId).slice(0, 15),
+        activeJudgeSession: service.store.getJudgeSession(group.groupId) ?? null,
+      }))
+      return ok({ groups })
+    },
+
+    'POST /groups/update': async (request) => {
+      const body = await readJsonBody<{ groupId?: string; patch?: GroupConfigPatch }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? '').trim()
+      if (!groupId) return fail('请填写 QQ 群号 / 频道 ID', 400)
+      const { group, changes } = await service.updateGroupConfig(groupId, body.value.patch ?? {})
+      return ok({ group, changes })
+    },
+
+    'POST /groups/delete': async (request) => {
+      const body = await readJsonBody<{ groupId?: string }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? '').trim()
+      if (!groupId) return fail('请提供 groupId', 400)
+      const deleted = await service.store.deleteGroup(groupId)
+      return ok({ deleted })
+    },
+
+    'POST /groups/ai-config': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        instruction?: string
+        dryRun?: boolean
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? '').trim()
+      const instruction = String(body.value.instruction ?? '').trim()
+      if (!groupId || !instruction) {
+        return fail('请填写目标群号与自然语言配置指令', 400)
+      }
+      const result = await service.configureGroupByNaturalLanguage(groupId, instruction, {
+        dryRun: Boolean(body.value.dryRun),
+      })
+      return ok(result)
+    },
+
+    'POST /contests/fetch': async (request) => {
+      const body = await readJsonBody<{
+        scope?: 'today' | 'upcoming'
+        days?: number
+        platforms?: ContestPlatform[]
+        forceRefresh?: boolean
+      }>(request)
+      if (!body.isOk) return body.response
+      const platforms =
+        Array.isArray(body.value.platforms) && body.value.platforms.length > 0
+          ? body.value.platforms
+          : undefined
+      const result =
+        body.value.scope === 'upcoming'
+          ? await service.contests.getUpcomingContests(platforms, {
+              days: body.value.days ?? 3,
+              forceRefresh: Boolean(body.value.forceRefresh),
+            })
+          : await service.contests.getTodayContests(platforms, {
+              forceRefresh: Boolean(body.value.forceRefresh),
+            })
+      return ok({
+        ...result,
+        formatted: service.contests.formatContestMessage(result.contests, {
+          warnings: result.warnings,
+          includeDate: body.value.scope === 'upcoming',
+        }),
+      })
+    },
+
+    'POST /contests/push': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        botSid?: string
+        platforms?: ContestPlatform[]
+        forceRefresh?: boolean
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? '').trim()
+      if (!groupId) return fail('请提供目标群号 groupId', 400)
+      const res = await service.pushTodayContestsToGroup(groupId, {
+        botSid: body.value.botSid,
+        platforms: body.value.platforms,
+        forceRefresh: Boolean(body.value.forceRefresh),
+      })
+      return ok(res)
+    },
+
+    'GET /scoreboard/contests': async (_request, url) => {
+      const statusParam = url.searchParams.get('status')
+      const status =
+        statusParam === 'running' || statusParam === 'upcoming' || statusParam === 'finished'
+          ? statusParam
+          : 'all'
+      const keyword = url.searchParams.get('keyword') ?? undefined
+      const limit = Number(url.searchParams.get('limit') ?? 30)
+      const forceRefresh = url.searchParams.get('fresh') === '1'
+      const contests = await service.scoreboard.listContests({
+        status,
+        keyword,
+        limit: Number.isFinite(limit) && limit > 0 ? limit : 30,
+        forceRefresh,
+      })
+      return ok({ contests })
+    },
+
+    'POST /scoreboard/query': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        keyword?: string
+        contestPath?: string
+        contestQuery?: string
+        dataBaseUrl?: string
+        officialOnly?: boolean
+        limit?: number
+        forceRefresh?: boolean
+      }>(request)
+      if (!body.isOk) return body.response
+      const res = await service.queryScoreboardForGroup(body.value.groupId, {
+        keyword: body.value.keyword,
+        contestPath: body.value.contestPath,
+        contestQuery: body.value.contestQuery,
+        dataBaseUrl: body.value.dataBaseUrl,
+        officialOnly: Boolean(body.value.officialOnly),
+        limit: body.value.limit,
+        forceRefresh: Boolean(body.value.forceRefresh),
+      })
+      return ok(res)
+    },
+
+    'POST /daily/preview': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        modeOverride?: DailyProblemMode
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? 'preview').trim() || 'preview'
+      const res = await service.generateDailyProblemForGroup(groupId, {
+        modeOverride: body.value.modeOverride,
+        push: false,
+        recordHistory: false,
+      })
+      return ok(res)
+    },
+
+    'POST /daily/push': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        botSid?: string
+        modeOverride?: DailyProblemMode
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? '').trim()
+      if (!groupId) return fail('请提供目标群号 groupId', 400)
+      const res = await service.generateDailyProblemForGroup(groupId, {
+        modeOverride: body.value.modeOverride,
+        push: true,
+        recordHistory: true,
+        botSid: body.value.botSid,
+      })
+      return ok(res)
+    },
+
+    'POST /judge/select': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        targetRef?: string
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? 'webui-lab').trim() || 'webui-lab'
+      const targetRef = String(body.value.targetRef ?? '').trim()
+      if (!targetRef) return fail('请填写题号或在线 OJ 题目链接', 400)
+      const res = await service.selectProblemForGroup(groupId, targetRef, {
+        userId: 'webui',
+        userName: 'WebUI 管理员',
+      })
+      return ok(res)
+    },
+
+    'POST /judge/evaluate': async (request) => {
+      const body = await readJsonBody<{
+        groupId?: string
+        problemRef?: string
+        approach?: string
+        userName?: string
+      }>(request)
+      if (!body.isOk) return body.response
+      const groupId = String(body.value.groupId ?? 'webui-lab').trim() || 'webui-lab'
+      const approach = String(body.value.approach ?? '').trim()
+      if (!approach) return fail('请填写待判定的做法简述', 400)
+      const res = await service.judgeSolutionForGroup(
+        groupId,
+        approach,
+        {
+          userId: 'webui',
+          userName: String(body.value.userName ?? 'WebUI 测试者').trim() || 'WebUI 测试者',
+        },
+        { inlineProblemRef: body.value.problemRef },
+      )
+      return ok(res)
+    },
+
+    'GET /logs': () => ok({ logs: service.store.getLogs() }),
+
+    'POST /logs/clear': () => {
+      service.store.clearLogs()
+      return ok({ cleared: true })
+    },
+  }
+
+  return {
+    async fetch(request: Request): Promise<Response> {
+      const url = new URL(request.url)
+      const subPath = extractSubPath(url.pathname)
+      const method = request.method.toUpperCase()
+      const handler = routes[`${method} ${subPath}`]
+      if (!handler) {
+        return fail(`未知接口路径：${method} ${subPath}`, 404)
+      }
+      try {
+        return await handler(request, url)
+      } catch (err) {
+        service.logger.error(`WebUI API 错误 (${method} ${subPath})`, err)
+        return fail(formatErrorMessage(err), 500)
+      }
+    },
+  }
+}
+
+/** Mounts LuckyACM's WebUI REST API once `webuiServer` becomes available. */
+export function registerWebUIApi(ctx: Context, service: LuckyAcmService): void {
+  ctx.inject(['webuiServer'], (subCtx) => {
+    const handler = createWebUIApiHandler(service)
+    const dispose = subCtx.webuiServer.route(WEBUI_API_PREFIX, handler)
+    service.logger.info(`WebUI 控制台 API 已挂载：${WEBUI_API_PREFIX}`)
+    subCtx.effect(() => () => {
+      dispose()
+    })
+  })
+}

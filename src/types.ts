@@ -1,0 +1,334 @@
+import type { Context } from '@luckylillia-dev/plugin-sdk'
+
+/** Supported online contest platforms for daily reminders and queries. */
+export type ContestPlatform = 'codeforces' | 'atcoder' | 'nowcoder' | 'luogu' | 'xcpcio'
+
+export type ContestPhase = 'upcoming' | 'running' | 'finished'
+
+export interface ContestItem {
+  id: string
+  platform: ContestPlatform
+  name: string
+  url: string
+  startTimeSec: number
+  endTimeSec: number
+  durationSec: number
+  phase: ContestPhase
+  rated?: string
+  extra?: string
+}
+
+export interface ContestFetchWarning {
+  platform: ContestPlatform
+  message: string
+}
+
+export interface ContestFetchResult {
+  contests: ContestItem[]
+  warnings: ContestFetchWarning[]
+  fetchedAtMs: number
+}
+
+/** Normalized XCPCIO contest metadata from `index/contest_list.json` or custom board URLs. */
+export interface XcpcioContestSummary {
+  key: string
+  path: string
+  boardLink: string
+  boardUrl: string
+  dataBaseUrl: string
+  name: string
+  category: string
+  startTimeSec: number
+  endTimeSec: number
+  frozenTimeSec: number
+  status: ContestPhase
+}
+
+export interface XcpcioProblemStatus {
+  problemId: string
+  label: string
+  solved: boolean
+  solvedTimeMin: number | null
+  attempts: number
+  wrongAttempts: number
+  pendingAttempts: number
+  isFirstBlood: boolean
+}
+
+export type MedalKind = 'gold' | 'silver' | 'bronze'
+
+export interface XcpcioTeamStanding {
+  teamId: string
+  name: string
+  organization: string
+  members: string[]
+  coaches: string[]
+  location?: string
+  groups: string[]
+  isOfficial: boolean
+  isGirl: boolean
+  solved: number
+  penaltyMin: number
+  pendingCount: number
+  rank: number
+  officialRank: number | null
+  schoolRank: number | null
+  medal: MedalKind | null
+  problems: XcpcioProblemStatus[]
+}
+
+export interface XcpcioBoardSnapshot {
+  contest: XcpcioContestSummary
+  penaltyPerWrongSec: number
+  frozenTimeSec: number
+  isFrozen: boolean
+  problemLabels: string[]
+  totalTeams: number
+  officialTeams: number
+  totalRuns: number
+  fetchedAtMs: number
+  standings: XcpcioTeamStanding[]
+}
+
+export interface ScoreboardQueryOptions {
+  keyword?: string
+  contestQuery?: string
+  contestPath?: string
+  dataBaseUrl?: string
+  officialOnly?: boolean
+  limit?: number
+  forceRefresh?: boolean
+}
+
+export interface ScoreboardQueryResult {
+  snapshot: XcpcioBoardSnapshot
+  matchedTeams: XcpcioTeamStanding[]
+  totalMatched: number
+  keyword: string
+}
+
+/** Supported online judge platforms for problem search and solution judging. */
+export type OjPlatform = 'codeforces' | 'atcoder' | 'luogu' | 'custom'
+
+export interface ProblemSample {
+  input: string
+  output: string
+}
+
+export interface ProblemStatement {
+  title: string
+  timeLimit?: string
+  memoryLimit?: string
+  background?: string
+  description: string
+  inputFormat?: string
+  outputFormat?: string
+  samples: ProblemSample[]
+  hint?: string
+  sourceLabel: string
+  language?: string
+}
+
+export interface OjProblem {
+  /** Canonical unique key such as `codeforces:1900C`, `luogu:P1001`, `atcoder:abc300_d`. */
+  key: string
+  platform: OjPlatform
+  problemId: string
+  title: string
+  url: string
+  rating?: number
+  difficultyLabel?: string
+  tags: string[]
+  solvedCount?: number
+  statement?: ProblemStatement
+}
+
+export type DailyProblemMode = 'oj-search' | 'ai-generate'
+export type DailyProblemSource = 'codeforces' | 'luogu' | 'atcoder' | 'any'
+export type TagMatchMode = 'any' | 'all'
+
+export interface DailyProblemRecord {
+  dateKey: string
+  pushedAtMs: number
+  mode: DailyProblemMode
+  problem: OjProblem
+  aiReason?: string
+  aiSummary?: string
+  verified?: boolean
+  usedBackend?: string
+}
+
+export type JudgeVerdict = 'AC' | 'PARTIAL' | 'TLE_MLE' | 'WA' | 'UNCLEAR'
+
+export interface JudgeResult {
+  verdict: JudgeVerdict
+  score: number
+  timeComplexity?: string
+  spaceComplexity?: string
+  summary: string
+  strengths: string[]
+  issues: string[]
+  counterexample?: string
+  hint?: string
+  rawText: string
+  usedBackend: string
+  statementVerified: boolean
+}
+
+export interface JudgeAttempt {
+  id: string
+  userId: string
+  userName: string
+  approach: string
+  result: JudgeResult
+  submittedAtMs: number
+}
+
+export interface ActiveJudgeSession {
+  problem: OjProblem
+  selectedByUserId: string
+  selectedByUserName: string
+  selectedAtMs: number
+  statementLoaded: boolean
+  attempts: JudgeAttempt[]
+}
+
+export interface GroupContestReminderConfig {
+  enabled: boolean
+  pushTime: string
+  platforms: ContestPlatform[]
+  preAlertMinutes: number
+  notifyWhenEmpty: boolean
+  lastDailyDate?: string
+  alertedContestKeys: string[]
+}
+
+export interface GroupScoreboardConfig {
+  boundContestPath?: string
+  boundContestName?: string
+  boundDataBaseUrl?: string
+  watchedKeywords: string[]
+}
+
+export interface GroupDailyProblemConfig {
+  enabled: boolean
+  pushTime: string
+  mode: DailyProblemMode
+  source: DailyProblemSource
+  tags: string[]
+  tagMatchMode: TagMatchMode
+  ratingMin: number
+  ratingMax: number
+  luoguDifficultyMin: number
+  luoguDifficultyMax: number
+  aiRequirement: string
+  includeBrief: boolean
+  lastPushedDate?: string
+}
+
+export interface GroupAcmSettings {
+  groupId: string
+  botSid?: string
+  groupName?: string
+  contestReminder: GroupContestReminderConfig
+  scoreboard: GroupScoreboardConfig
+  dailyProblem: GroupDailyProblemConfig
+  updatedAtMs: number
+}
+
+export interface GroupConfigPatch {
+  botSid?: string
+  groupName?: string
+  contestReminder?: Partial<Omit<GroupContestReminderConfig, 'alertedContestKeys'>>
+  scoreboard?: Partial<GroupScoreboardConfig>
+  dailyProblem?: Partial<GroupDailyProblemConfig>
+}
+
+export interface AiConfigParseResult {
+  patch: GroupConfigPatch
+  summary: string
+  changes: string[]
+  warnings: string[]
+  needsClarification: boolean
+  clarificationQuestion?: string
+  usedBackend: string
+}
+
+/** Compatible subset of `@luckylillia/plugin-aiprovider` & LuckyGemini `ctx.ai`. */
+export interface LLBotAiInfo {
+  name: string
+  models: string[]
+  model?: string
+  proxy?: boolean
+  provider?: string
+}
+
+export interface AiModelSelection {
+  ai: string
+  model: string
+}
+
+export type AiProviderSource = 'auto' | 'llbot-ai' | 'openai'
+
+export interface LLBotAiChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+export interface LLBotAiChatOptions {
+  ai?: string
+  model?: string
+  temperature?: number
+  maxTokens?: number
+  timeout?: number
+  signal?: AbortSignal
+  body?: Record<string, unknown>
+}
+
+export interface LLBotAiChatResult {
+  text: string
+  ai: string
+  model: string
+  usage?: {
+    input: number
+    output: number
+  }
+  finishReason?: string
+  reasoning?: string
+  raw?: Record<string, unknown>
+}
+
+export interface LLBotAiProvider {
+  list(): LLBotAiInfo[]
+  get(name?: string): LLBotAiInfo | undefined
+  defaultName?(): string
+  chat(input: string | LLBotAiChatMessage[], options?: LLBotAiChatOptions): Promise<LLBotAiChatResult>
+}
+
+export interface AiBackendStatus {
+  providerSource: AiProviderSource
+  isLlbotAiAvailable: boolean
+  llbotAiServices: LLBotAiInfo[]
+  selectedAi: string
+  selectedModel: string
+  isOpenAiConfigured: boolean
+  activeBackendLabel: string
+  isReady: boolean
+}
+
+export interface LogEntry {
+  at: number
+  level: 'debug' | 'info' | 'warn' | 'error'
+  message: string
+}
+
+export interface PluginLogger {
+  debug(message: string): void
+  info(message: string): void
+  warn(message: string): void
+  error(message: string, err?: unknown): void
+}
+
+export interface AcmContext extends Context {
+  ai?: LLBotAiProvider
+}

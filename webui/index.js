@@ -1,0 +1,1322 @@
+// Plain ES module, zero build step: React and SDK come from LuckyLilliaBot WebUI's import map.
+import { createElement as h, useCallback, useEffect, useState } from 'react'
+import {
+  SchemaSettings,
+  SelectInput,
+  StatusNotice,
+  usePluginContext,
+} from '@luckylillia-dev/plugin-sdk/webui'
+
+const API_BASE = '/api/lucky-acm'
+const POLL_STATUS_MS = 10_000
+const CONSOLE_PAGE_ORDER = 58
+const DASHBOARD_CARD_ORDER = 68
+
+const TABS = [
+  { id: 'groups', label: '分群配置与 AI 对话调参' },
+  { id: 'contests', label: '在线比赛日程' },
+  { id: 'scoreboard', label: 'ICPC/CCPC 实时外榜' },
+  { id: 'daily', label: '每日一题预览与推送' },
+  { id: 'judge', label: 'AI 做法判定与日志' },
+]
+
+const PLATFORM_OPTIONS = [
+  { id: 'codeforces', label: 'Codeforces' },
+  { id: 'atcoder', label: 'AtCoder' },
+  { id: 'nowcoder', label: '牛客竞赛' },
+  { id: 'luogu', label: '洛谷' },
+  { id: 'xcpcio', label: 'XCPCIO' },
+]
+
+const DAILY_MODE_OPTIONS = [
+  { value: 'oj-search', label: '在线 OJ 题库随机搜题' },
+  { value: 'ai-generate', label: '由 AI 插件自主出题' },
+]
+
+const DAILY_SOURCE_OPTIONS = [
+  { value: 'codeforces', label: 'Codeforces' },
+  { value: 'luogu', label: '洛谷 (Luogu)' },
+  { value: 'atcoder', label: 'AtCoder' },
+  { value: 'any', label: '自动随机 (CF/洛谷/AT)' },
+]
+
+const TAG_MATCH_OPTIONS = [
+  { value: 'any', label: '命中任一标签 (OR)' },
+  { value: 'all', label: '同时包含全部标签 (AND)' },
+]
+
+const SETTINGS_SECTIONS = [
+  {
+    title: '基础与权限设置',
+    description: '总开关、时区、指令前缀及群聊 AI 自然语言配置权限',
+    fields: ['enabled', 'timezone', 'commandName', 'allowNaturalLanguageConfig', 'requireAdminForConfig'],
+  },
+  {
+    title: '在线比赛日程默认设置',
+    description: '默认监控平台、推送时间、赛前提醒分钟数与缓存',
+    fields: ['contests'],
+  },
+  {
+    title: 'ICPC / CCPC 实时外榜设置',
+    description: 'XCPCIO 数据源地址、外榜缓存 TTL 与默认返回条数',
+    fields: ['scoreboard'],
+  },
+  {
+    title: '每日一题默认设置',
+    description: '默认推送时间、出题方式（OJ 搜题 / AI 出题）、标签难度与去重历史',
+    fields: ['dailyProblem'],
+  },
+  {
+    title: 'AI 做法判定与模型接入',
+    description: '接入 LuckyGemini / LLBot AI 服务 (ctx.ai) 或 OpenAI 兼容接口',
+    fields: ['judge', 'ai'],
+  },
+  {
+    title: '网络与初始化群列表',
+    description: 'HTTP 请求超时、User-Agent 与启动初始化群配置',
+    fields: ['http', 'seedGroups'],
+    collapsed: true,
+  },
+]
+
+const TONES = {
+  green: { bg: 'rgba(16,185,129,0.15)', fg: 'rgb(16,185,129)' },
+  amber: { bg: 'rgba(245,158,11,0.16)', fg: 'rgb(217,119,6)' },
+  red: { bg: 'rgba(239,68,68,0.15)', fg: 'rgb(239,68,68)' },
+  blue: { bg: 'rgba(59,130,246,0.15)', fg: 'rgb(59,130,246)' },
+  neutral: { bg: 'rgba(148,163,184,0.16)', fg: 'inherit' },
+}
+
+const STYLES = {
+  card: {
+    padding: 16,
+    borderRadius: 14,
+    border: '1px solid var(--border-color, rgba(148,163,184,0.22))',
+    background: 'var(--bg-card, rgba(148,163,184,0.06))',
+    display: 'grid',
+    gap: 12,
+  },
+  input: {
+    width: '100%',
+    padding: '8px 12px',
+    borderRadius: 10,
+    border: '1px solid var(--border-color, rgba(148,163,184,0.28))',
+    background: 'transparent',
+    color: 'inherit',
+    fontSize: 13,
+  },
+  textarea: {
+    width: '100%',
+    minHeight: 78,
+    padding: '8px 12px',
+    borderRadius: 10,
+    border: '1px solid var(--border-color, rgba(148,163,184,0.28))',
+    background: 'transparent',
+    color: 'inherit',
+    fontSize: 13,
+    resize: 'vertical',
+  },
+  pre: {
+    margin: 0,
+    padding: 12,
+    borderRadius: 10,
+    background: 'rgba(148,163,184,0.1)',
+    fontSize: 12,
+    lineHeight: 1.55,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  },
+  grid2: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+    gap: 12,
+  },
+  grid4: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+    gap: 10,
+  },
+  rowWrap: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: 8,
+    alignItems: 'center',
+  },
+}
+
+function Pill({ tone = 'neutral', children }) {
+  const palette = TONES[tone] || TONES.neutral
+  return h(
+    'span',
+    {
+      style: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        padding: '3px 9px',
+        borderRadius: 999,
+        fontSize: 12,
+        fontWeight: 500,
+        background: palette.bg,
+        color: palette.fg,
+      },
+    },
+    children,
+  )
+}
+
+function HashLink({ page, className, children }) {
+  const ctx = usePluginContext()
+  return h('a', { href: ctx.pageHref(page), className }, children)
+}
+
+function FieldLabel({ label, children }) {
+  return h(
+    'label',
+    { style: { display: 'grid', gap: 5, fontSize: 12 } },
+    h('span', { className: 'text-theme-muted' }, label),
+    children,
+  )
+}
+
+function useAcmStatus(pollMs = POLL_STATUS_MS) {
+  const ctx = usePluginContext()
+  const [status, setStatus] = useState(null)
+  const [error, setError] = useState('')
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await ctx.api(`${API_BASE}/status`)
+      setStatus(data)
+      setError('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [ctx])
+
+  useEffect(() => {
+    void refresh()
+    const timer = setInterval(() => void refresh(), pollMs)
+    return () => clearInterval(timer)
+  }, [refresh, pollMs])
+
+  return { status, error, refresh }
+}
+
+function GroupsTab({ status, onUpdated }) {
+  const ctx = usePluginContext()
+  const [groups, setGroups] = useState([])
+  const [selectedId, setSelectedId] = useState('')
+  const [newGroupId, setNewGroupId] = useState('')
+  const [draft, setDraft] = useState(null)
+  const [aiPrompt, setAiPrompt] = useState('')
+  const [aiOutput, setAiOutput] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const loadGroups = useCallback(async () => {
+    try {
+      const data = await ctx.api(`${API_BASE}/groups`)
+      const list = Array.isArray(data?.groups) ? data.groups : []
+      setGroups(list)
+      setSelectedId((prev) => {
+        if (prev && list.some((g) => g.groupId === prev)) return prev
+        return list[0]?.groupId ?? ''
+      })
+    } catch (err) {
+      ctx.toast(`加载群列表失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }, [ctx])
+
+  useEffect(() => {
+    void loadGroups()
+  }, [loadGroups])
+
+  useEffect(() => {
+    const found = groups.find((g) => g.groupId === selectedId)
+    setDraft(found ? JSON.parse(JSON.stringify(found)) : null)
+  }, [groups, selectedId])
+
+  const createGroup = async () => {
+    const id = newGroupId.trim()
+    if (!id) return
+    setBusy(true)
+    try {
+      await ctx.api(`${API_BASE}/groups/update`, {
+        method: 'POST',
+        body: { groupId: id, patch: {} },
+      })
+      setNewGroupId('')
+      setSelectedId(id)
+      await loadGroups()
+      onUpdated?.()
+      ctx.toast(`已添加群 ${id}`)
+    } catch (err) {
+      ctx.toast(`添加失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const saveDraft = async () => {
+    if (!draft) return
+    setBusy(true)
+    try {
+      const { changes } = await ctx.api(`${API_BASE}/groups/update`, {
+        method: 'POST',
+        body: {
+          groupId: draft.groupId,
+          patch: {
+            botSid: draft.botSid || '',
+            contestReminder: draft.contestReminder,
+            scoreboard: draft.scoreboard,
+            dailyProblem: draft.dailyProblem,
+          },
+        },
+      })
+      await loadGroups()
+      onUpdated?.()
+      ctx.toast(changes?.length ? `已保存（${changes.length} 项变更）` : '群配置已保存')
+    } catch (err) {
+      ctx.toast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeGroup = async () => {
+    if (!draft) return
+    setBusy(true)
+    try {
+      await ctx.api(`${API_BASE}/groups/delete`, {
+        method: 'POST',
+        body: { groupId: draft.groupId },
+      })
+      setSelectedId('')
+      await loadGroups()
+      onUpdated?.()
+      ctx.toast(`已移除群 ${draft.groupId}`)
+    } catch (err) {
+      ctx.toast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runAiConfig = async () => {
+    if (!draft || !aiPrompt.trim()) return
+    setBusy(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/groups/ai-config`, {
+        method: 'POST',
+        body: { groupId: draft.groupId, instruction: aiPrompt.trim() },
+      })
+      setAiOutput(res.replyText || '')
+      await loadGroups()
+      onUpdated?.()
+      ctx.toast('AI 配置指令已执行')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setAiOutput(`执行失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const botOptions = [
+    { value: '', label: '自动选择在线机器人' },
+    ...(status?.bots || []).map((b) => ({
+      value: b.sid,
+      label: `${b.name || b.selfId} (${b.sid})`,
+    })),
+  ]
+
+  const togglePlatform = (plat) => {
+    if (!draft) return
+    const cur = new Set(draft.contestReminder.platforms || [])
+    if (cur.has(plat)) {
+      if (cur.size > 1) cur.delete(plat)
+    } else {
+      cur.add(plat)
+    }
+    setDraft({
+      ...draft,
+      contestReminder: { ...draft.contestReminder, platforms: [...cur] },
+    })
+  }
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 14 } },
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '管理 QQ 群订阅'),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h('input', {
+          style: { ...STYLES.input, maxWidth: 240 },
+          placeholder: '输入 QQ 群号（如 123456789）',
+          value: newGroupId,
+          onChange: (e) => setNewGroupId(e.target.value),
+        }),
+        h(
+          'button',
+          { type: 'button', className: 'btn-primary', disabled: busy, onClick: createGroup },
+          '添加群配置',
+        ),
+        h(
+          'button',
+          { type: 'button', className: 'btn-glass', disabled: busy, onClick: () => void loadGroups() },
+          '刷新',
+        ),
+      ),
+      groups.length > 0
+        ? h(
+            'div',
+            { style: STYLES.rowWrap },
+            groups.map((g) =>
+              h(
+                'button',
+                {
+                  key: g.groupId,
+                  type: 'button',
+                  className: selectedId === g.groupId ? 'btn-primary' : 'btn-glass',
+                  onClick: () => setSelectedId(g.groupId),
+                },
+                `群 ${g.groupId}${g.contestReminder.enabled ? ' 📅' : ''}${g.dailyProblem.enabled ? ' 🎯' : ''}`,
+              ),
+            ),
+          )
+        : h('div', { className: 'text-theme-muted', style: { fontSize: 13 } }, '暂未配置任何群，可在上方输入群号添加或在 QQ 群内直接发送「配置每日一题 ...」。'),
+    ),
+
+    draft
+      ? h(
+          'div',
+          { style: { display: 'grid', gap: 14 } },
+          // AI natural language config panel
+          h(
+            'div',
+            { style: STYLES.card },
+            h('div', { style: { fontWeight: 600, fontSize: 14 } }, `🤖 AI 对话配置（群 ${draft.groupId}）`),
+            h(
+              'div',
+              { className: 'text-theme-muted', style: { fontSize: 12 } },
+              '支持与 QQ 群内完全一致的自然语言调参，例如：“每天9点推一道CF 1600-1900分的dp或图论题”或“改成让AI每天20点挑一道区域赛铜牌思维构造题”。',
+            ),
+            h('textarea', {
+              style: STYLES.textarea,
+              placeholder: '输入自然语言配置指令…',
+              value: aiPrompt,
+              onChange: (e) => setAiPrompt(e.target.value),
+            }),
+            h(
+              'div',
+              { style: STYLES.rowWrap },
+              h(
+                'button',
+                { type: 'button', className: 'btn-primary', disabled: busy || !aiPrompt.trim(), onClick: runAiConfig },
+                '通过 AI 解析并应用',
+              ),
+            ),
+            aiOutput ? h('pre', { style: STYLES.pre }, aiOutput) : null,
+          ),
+
+          // Manual structured config panel
+          h(
+            'div',
+            { style: STYLES.card },
+            h(
+              'div',
+              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
+              h('div', { style: { fontWeight: 600, fontSize: 14 } }, `⚙️ 后台精细配置（群 ${draft.groupId}）`),
+              h(
+                'div',
+                { style: STYLES.rowWrap },
+                h('button', { type: 'button', className: 'btn-primary', disabled: busy, onClick: saveDraft }, '保存本群配置'),
+                h('button', { type: 'button', className: 'btn-glass', disabled: busy, onClick: removeGroup }, '删除本群'),
+              ),
+            ),
+            h(
+              FieldLabel,
+              { label: '发送机器人账号' },
+              h(SelectInput, {
+                value: draft.botSid || '',
+                options: botOptions,
+                onChange: (v) => setDraft({ ...draft, botSid: v }),
+              }),
+            ),
+            h('div', { style: { fontWeight: 600, fontSize: 13, marginTop: 4 } }, '1. 每日比赛日程提醒'),
+            h(
+              'div',
+              { style: STYLES.grid2 },
+              h(
+                'label',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(draft.contestReminder.enabled),
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      contestReminder: { ...draft.contestReminder, enabled: e.target.checked },
+                    }),
+                }),
+                '启用每日比赛提醒',
+              ),
+              h(
+                'label',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(draft.contestReminder.notifyWhenEmpty),
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      contestReminder: { ...draft.contestReminder, notifyWhenEmpty: e.target.checked },
+                    }),
+                }),
+                '无比赛日仍发送通知',
+              ),
+              h(
+                FieldLabel,
+                { label: '每日推送时间 (HH:MM)' },
+                h('input', {
+                  style: STYLES.input,
+                  value: draft.contestReminder.pushTime,
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      contestReminder: { ...draft.contestReminder, pushTime: e.target.value },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: '赛前提醒提前分钟数 (0 关闭)' },
+                h('input', {
+                  type: 'number',
+                  style: STYLES.input,
+                  value: draft.contestReminder.preAlertMinutes,
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      contestReminder: {
+                        ...draft.contestReminder,
+                        preAlertMinutes: Number(e.target.value) || 0,
+                      },
+                    }),
+                }),
+              ),
+            ),
+            h(
+              'div',
+              { style: STYLES.rowWrap },
+              PLATFORM_OPTIONS.map((p) => {
+                const active = (draft.contestReminder.platforms || []).includes(p.id)
+                return h(
+                  'button',
+                  {
+                    key: p.id,
+                    type: 'button',
+                    className: active ? 'btn-primary' : 'btn-glass',
+                    onClick: () => togglePlatform(p.id),
+                  },
+                  p.label,
+                )
+              }),
+            ),
+
+            h('div', { style: { fontWeight: 600, fontSize: 13, marginTop: 8 } }, '2. 每日一题推送设置'),
+            h(
+              'div',
+              { style: STYLES.grid2 },
+              h(
+                'label',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(draft.dailyProblem.enabled),
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: { ...draft.dailyProblem, enabled: e.target.checked },
+                    }),
+                }),
+                '启用每日一题定时推送',
+              ),
+              h(
+                'label',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(draft.dailyProblem.includeBrief),
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: { ...draft.dailyProblem, includeBrief: e.target.checked },
+                    }),
+                }),
+                '附带题意摘要',
+              ),
+              h(
+                FieldLabel,
+                { label: '推送时间 (HH:MM)' },
+                h('input', {
+                  style: STYLES.input,
+                  value: draft.dailyProblem.pushTime,
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: { ...draft.dailyProblem, pushTime: e.target.value },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: '获取题目方式' },
+                h(SelectInput, {
+                  value: draft.dailyProblem.mode,
+                  options: DAILY_MODE_OPTIONS,
+                  onChange: (v) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: { ...draft.dailyProblem, mode: v },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: 'OJ 题库来源（OJ 搜题模式）' },
+                h(SelectInput, {
+                  value: draft.dailyProblem.source,
+                  options: DAILY_SOURCE_OPTIONS,
+                  onChange: (v) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: { ...draft.dailyProblem, source: v },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: '多标签匹配方式' },
+                h(SelectInput, {
+                  value: draft.dailyProblem.tagMatchMode,
+                  options: TAG_MATCH_OPTIONS,
+                  onChange: (v) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: { ...draft.dailyProblem, tagMatchMode: v },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: '标签列表（逗号分隔，支持中英文）' },
+                h('input', {
+                  style: STYLES.input,
+                  value: (draft.dailyProblem.tags || []).join(', '),
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: {
+                        ...draft.dailyProblem,
+                        tags: e.target.value
+                          .split(/[,，]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: 'CF / AtCoder 难度区间 (Min ~ Max)' },
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 6 } },
+                  h('input', {
+                    type: 'number',
+                    style: STYLES.input,
+                    value: draft.dailyProblem.ratingMin,
+                    onChange: (e) =>
+                      setDraft({
+                        ...draft,
+                        dailyProblem: { ...draft.dailyProblem, ratingMin: Number(e.target.value) || 0 },
+                      }),
+                  }),
+                  h('input', {
+                    type: 'number',
+                    style: STYLES.input,
+                    value: draft.dailyProblem.ratingMax,
+                    onChange: (e) =>
+                      setDraft({
+                        ...draft,
+                        dailyProblem: { ...draft.dailyProblem, ratingMax: Number(e.target.value) || 0 },
+                      }),
+                  }),
+                ),
+              ),
+              h(
+                FieldLabel,
+                { label: '洛谷难度区间 (1~7)' },
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 6 } },
+                  h('input', {
+                    type: 'number',
+                    min: 1,
+                    max: 7,
+                    style: STYLES.input,
+                    value: draft.dailyProblem.luoguDifficultyMin,
+                    onChange: (e) =>
+                      setDraft({
+                        ...draft,
+                        dailyProblem: {
+                          ...draft.dailyProblem,
+                          luoguDifficultyMin: Number(e.target.value) || 1,
+                        },
+                      }),
+                  }),
+                  h('input', {
+                    type: 'number',
+                    min: 1,
+                    max: 7,
+                    style: STYLES.input,
+                    value: draft.dailyProblem.luoguDifficultyMax,
+                    onChange: (e) =>
+                      setDraft({
+                        ...draft,
+                        dailyProblem: {
+                          ...draft.dailyProblem,
+                          luoguDifficultyMax: Number(e.target.value) || 5,
+                        },
+                      }),
+                  }),
+                ),
+              ),
+            ),
+            h(
+              FieldLabel,
+              { label: 'AI 出题要求提示（AI 自主出题模式）' },
+              h('textarea', {
+                style: STYLES.textarea,
+                value: draft.dailyProblem.aiRequirement || '',
+                onChange: (e) =>
+                  setDraft({
+                    ...draft,
+                    dailyProblem: { ...draft.dailyProblem, aiRequirement: e.target.value },
+                  }),
+              }),
+            ),
+            h('div', { style: { fontWeight: 600, fontSize: 13, marginTop: 8 } }, '3. 外榜绑定与关注'),
+            h(
+              'div',
+              { style: STYLES.grid2 },
+              h(
+                FieldLabel,
+                { label: '固定绑定 XCPCIO 路径（留空则自动检测进行中赛事）' },
+                h('input', {
+                  style: STYLES.input,
+                  placeholder: '如 icpc/51st/shanghai',
+                  value: draft.scoreboard.boundContestPath || '',
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      scoreboard: { ...draft.scoreboard, boundContestPath: e.target.value },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: '默认关注的学校/队名/选手（逗号分隔）' },
+                h('input', {
+                  style: STYLES.input,
+                  placeholder: '如 清华大学, 张三',
+                  value: (draft.scoreboard.watchedKeywords || []).join(', '),
+                  onChange: (e) =>
+                    setDraft({
+                      ...draft,
+                      scoreboard: {
+                        ...draft.scoreboard,
+                        watchedKeywords: e.target.value
+                          .split(/[,，]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      },
+                    }),
+                }),
+              ),
+            ),
+          ),
+        )
+      : null,
+  )
+}
+
+function ContestsTab() {
+  const ctx = usePluginContext()
+  const [scope, setScope] = useState('today')
+  const [days, setDays] = useState(3)
+  const [groupId, setGroupId] = useState('')
+  const [output, setOutput] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  const fetchList = async (forceRefresh = false) => {
+    setLoading(true)
+    try {
+      const data = await ctx.api(`${API_BASE}/contests/fetch`, {
+        method: 'POST',
+        body: { scope, days, forceRefresh },
+      })
+      setOutput(data.formatted || '')
+    } catch (err) {
+      ctx.toast(`获取失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const pushNow = async () => {
+    if (!groupId.trim()) {
+      ctx.toast('请先填写目标 QQ 群号', 'warning')
+      return
+    }
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/contests/push`, {
+        method: 'POST',
+        body: { groupId: groupId.trim() },
+      })
+      setOutput(res.message || '')
+      ctx.toast(res.sent ? `已推送今日比赛到群 ${groupId}` : '未找到在线机器人，推送失败', res.sent ? 'success' : 'warning')
+    } catch (err) {
+      ctx.toast(`推送失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return h(
+    'div',
+    { style: STYLES.card },
+    h('div', { style: { fontWeight: 600, fontSize: 14 } }, '📅 在线比赛日程查询与测试推送'),
+    h(
+      'div',
+      { style: STYLES.rowWrap },
+      h(
+        'button',
+        { type: 'button', className: scope === 'today' ? 'btn-primary' : 'btn-glass', onClick: () => setScope('today') },
+        '今日比赛',
+      ),
+      h(
+        'button',
+        { type: 'button', className: scope === 'upcoming' ? 'btn-primary' : 'btn-glass', onClick: () => setScope('upcoming') },
+        '未来几天',
+      ),
+      scope === 'upcoming'
+        ? h('input', {
+            type: 'number',
+            min: 1,
+            max: 30,
+            style: { ...STYLES.input, width: 90 },
+            value: days,
+            onChange: (e) => setDays(Number(e.target.value) || 3),
+          })
+        : null,
+      h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void fetchList(false) }, '查询日程'),
+      h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void fetchList(true) }, '强制刷新'),
+    ),
+    h(
+      'div',
+      { style: STYLES.rowWrap },
+      h('input', {
+        style: { ...STYLES.input, maxWidth: 240 },
+        placeholder: '立即推送到 QQ 群号',
+        value: groupId,
+        onChange: (e) => setGroupId(e.target.value),
+      }),
+      h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: pushNow }, '推送今日比赛到群'),
+    ),
+    output ? h('pre', { style: STYLES.pre }, output) : h('div', { className: 'text-theme-muted', style: { fontSize: 13 } }, '点击「查询日程」获取 Codeforces / AtCoder / 牛客 / 洛谷 / XCPCIO 赛程。'),
+  )
+}
+
+function ScoreboardTab() {
+  const ctx = usePluginContext()
+  const [contests, setContests] = useState([])
+  const [contestInput, setContestInput] = useState('')
+  const [keyword, setKeyword] = useState('')
+  const [officialOnly, setOfficialOnly] = useState(false)
+  const [output, setOutput] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  const loadContests = useCallback(async () => {
+    setLoading(true)
+    try {
+      const data = await ctx.api(`${API_BASE}/scoreboard/contests?limit=15`)
+      setContests(Array.isArray(data?.contests) ? data.contests : [])
+    } catch (err) {
+      ctx.toast(`拉取外榜索引失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }, [ctx])
+
+  useEffect(() => {
+    void loadContests()
+  }, [loadContests])
+
+  const queryBoard = async (forceRefresh = false) => {
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/scoreboard/query`, {
+        method: 'POST',
+        body: {
+          contestQuery: contestInput.trim() || undefined,
+          keyword: keyword.trim() || undefined,
+          officialOnly,
+          forceRefresh,
+        },
+      })
+      setOutput(res.message || '')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setOutput(`查询失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 14 } },
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🏆 ICPC / CCPC 实时外榜排名查询'),
+      h(
+        'div',
+        { style: STYLES.grid2 },
+        h(
+          FieldLabel,
+          { label: '赛事路径 / 关键词 / XCPCIO 链接（留空自动查进行中比赛）' },
+          h('input', {
+            style: STYLES.input,
+            placeholder: '如 icpc/51st/shanghai 或 厦门',
+            value: contestInput,
+            onChange: (e) => setContestInput(e.target.value),
+          }),
+        ),
+        h(
+          FieldLabel,
+          { label: '队名 / 学校 / 选手姓名关键词（留空展示 Top N）' },
+          h('input', {
+            style: STYLES.input,
+            placeholder: '如 上海交通大学 或 队员姓名',
+            value: keyword,
+            onChange: (e) => setKeyword(e.target.value),
+          }),
+        ),
+      ),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 } },
+          h('input', {
+            type: 'checkbox',
+            checked: officialOnly,
+            onChange: (e) => setOfficialOnly(e.target.checked),
+          }),
+          '仅显示正式队伍',
+        ),
+        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void queryBoard(false) }, '查询榜单'),
+        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void queryBoard(true) }, '强制刷新'),
+      ),
+      output ? h('pre', { style: STYLES.pre }, output) : null,
+    ),
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '进行中与近期 XCPCIO 赛事（点击快速填入）'),
+      h(
+        'div',
+        { style: { display: 'grid', gap: 6 } },
+        contests.map((c) =>
+          h(
+            'button',
+            {
+              key: c.path,
+              type: 'button',
+              className: 'btn-glass',
+              style: { justifyContent: 'space-between', textAlign: 'left', display: 'flex', gap: 10 },
+              onClick: () => setContestInput(c.path),
+            },
+            h('span', null, `${c.status === 'running' ? '🔴 ' : c.status === 'upcoming' ? '⏳ ' : '🏁 '}${c.name}`),
+            h('span', { className: 'text-theme-muted', style: { fontSize: 12 } }, c.path),
+          ),
+        ),
+      ),
+    ),
+  )
+}
+
+function DailyTab() {
+  const ctx = usePluginContext()
+  const [groupId, setGroupId] = useState('')
+  const [modeOverride, setModeOverride] = useState('')
+  const [output, setOutput] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  const runDaily = async (push) => {
+    if (push && !groupId.trim()) {
+      ctx.toast('推送到群需要填写 QQ 群号', 'warning')
+      return
+    }
+    setLoading(true)
+    try {
+      const endpoint = push ? `${API_BASE}/daily/push` : `${API_BASE}/daily/preview`
+      const res = await ctx.api(endpoint, {
+        method: 'POST',
+        body: {
+          groupId: groupId.trim() || 'preview',
+          modeOverride: modeOverride || undefined,
+        },
+      })
+      setOutput(res.message || '')
+      ctx.toast(push ? (res.sent ? '每日一题已推送到群' : '生成成功但未找到在线机器人') : '已生成预览')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setOutput(`执行失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return h(
+    'div',
+    { style: STYLES.card },
+    h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🎯 每日一题预览与立即推送'),
+    h(
+      'div',
+      { style: STYLES.grid2 },
+      h(
+        FieldLabel,
+        { label: '目标群号（预览时可留空使用默认配置）' },
+        h('input', {
+          style: STYLES.input,
+          placeholder: '如 123456789',
+          value: groupId,
+          onChange: (e) => setGroupId(e.target.value),
+        }),
+      ),
+      h(
+        FieldLabel,
+        { label: '本次出题方式覆盖' },
+        h(SelectInput, {
+          value: modeOverride,
+          options: [
+            { value: '', label: '跟随该群配置' },
+            ...DAILY_MODE_OPTIONS,
+          ],
+          onChange: setModeOverride,
+        }),
+      ),
+    ),
+    h(
+      'div',
+      { style: STYLES.rowWrap },
+      h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void runDaily(false) }, '预览抽题 / AI 出题'),
+      h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(true) }, '立即推送到群'),
+    ),
+    output ? h('pre', { style: STYLES.pre }, output) : null,
+  )
+}
+
+function JudgeAndLogsTab() {
+  const ctx = usePluginContext()
+  const [problemRef, setProblemRef] = useState('CF1A')
+  const [approach, setApproach] = useState('')
+  const [cardText, setCardText] = useState('')
+  const [verdictText, setVerdictText] = useState('')
+  const [logs, setLogs] = useState([])
+  const [loading, setLoading] = useState(false)
+
+  const loadLogs = useCallback(async () => {
+    try {
+      const data = await ctx.api(`${API_BASE}/logs`)
+      setLogs(Array.isArray(data?.logs) ? data.logs : [])
+    } catch {
+      // Ignore
+    }
+  }, [ctx])
+
+  useEffect(() => {
+    void loadLogs()
+  }, [loadLogs])
+
+  const fetchProblem = async () => {
+    if (!problemRef.trim()) return
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/judge/select`, {
+        method: 'POST',
+        body: { groupId: 'webui-lab', targetRef: problemRef.trim() },
+      })
+      setCardText(res.cardText || '')
+      ctx.toast('题目与题面拉取成功')
+    } catch (err) {
+      ctx.toast(`选题失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const runJudge = async () => {
+    if (!approach.trim()) return
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/judge/evaluate`, {
+        method: 'POST',
+        body: {
+          groupId: 'webui-lab',
+          problemRef: problemRef.trim() || undefined,
+          approach: approach.trim(),
+        },
+      })
+      setVerdictText(res.replyText || '')
+      void loadLogs()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setVerdictText(`判定失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 14 } },
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🧪 AI 做法判定实验室'),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h('input', {
+          style: { ...STYLES.input, maxWidth: 320 },
+          placeholder: '题号或 OJ 链接，如 CF1900C / P1001 / abc300_d',
+          value: problemRef,
+          onChange: (e) => setProblemRef(e.target.value),
+        }),
+        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: fetchProblem }, '拉取题面'),
+      ),
+      cardText ? h('pre', { style: STYLES.pre }, cardText) : null,
+      h('textarea', {
+        style: STYLES.textarea,
+        placeholder: '输入你的算法做法简述，让 AI 教练对照原题约束与样例判定正确性…',
+        value: approach,
+        onChange: (e) => setApproach(e.target.value),
+      }),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h('button', { type: 'button', className: 'btn-primary', disabled: loading || !approach.trim(), onClick: runJudge }, '提交 AI 判定'),
+      ),
+      verdictText ? h('pre', { style: STYLES.pre }, verdictText) : null,
+    ),
+    h(
+      'div',
+      { style: STYLES.card },
+      h(
+        'div',
+        { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+        h('div', { style: { fontWeight: 600, fontSize: 14 } }, '运行日志'),
+        h(
+          'div',
+          { style: STYLES.rowWrap },
+          h('button', { type: 'button', className: 'btn-glass', onClick: () => void loadLogs() }, '刷新'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn-glass',
+              onClick: async () => {
+                await ctx.api(`${API_BASE}/logs/clear`, { method: 'POST' })
+                setLogs([])
+              },
+            },
+            '清空',
+          ),
+        ),
+      ),
+      h(
+        'pre',
+        { style: { ...STYLES.pre, maxHeight: 260, overflowY: 'auto' } },
+        logs.length > 0
+          ? logs
+              .map((l) => `[${new Date(l.at).toLocaleTimeString()}] [${l.level.toUpperCase()}] ${l.message}`)
+              .join('\n')
+          : '暂无日志',
+      ),
+    ),
+  )
+}
+
+function LuckyAcmConsolePage() {
+  const { status, error, refresh } = useAcmStatus(POLL_STATUS_MS)
+  const [activeTab, setActiveTab] = useState('groups')
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 16 } },
+    error ? h(StatusNotice, null, `后端状态加载失败：${error}`) : null,
+    h(
+      'div',
+      { style: STYLES.card },
+      h(
+        'div',
+        { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 } },
+        h(
+          'div',
+          null,
+          h('div', { style: { fontSize: 18, fontWeight: 700 } }, '🏆 LuckyACM · ACM 竞赛助手控制台'),
+          h(
+            'div',
+            { className: 'text-theme-muted', style: { fontSize: 12, marginTop: 4 } },
+            `主指令 /${status?.commandName || 'acm'} · 时区 ${status?.timezone || 'Asia/Shanghai'} · ${status?.ai?.activeBackendLabel || '检测 AI 中…'}`,
+          ),
+        ),
+        h(
+          'div',
+          { style: STYLES.rowWrap },
+          h(Pill, { tone: status?.ai?.isReady ? 'green' : 'amber' }, status?.ai?.isReady ? 'AI 已就绪' : '未接通 AI'),
+          h(HashLink, { page: 'settings', className: 'btn-glass' }, '插件设置'),
+        ),
+      ),
+      h(
+        'div',
+        { style: STYLES.grid4 },
+        h(
+          'div',
+          { style: { padding: 12, borderRadius: 10, background: 'rgba(148,163,184,0.08)' } },
+          h('div', { className: 'text-theme-muted', style: { fontSize: 12 } }, '已配置群聊'),
+          h('div', { style: { fontSize: 20, fontWeight: 700 } }, String(status?.groupCount ?? 0)),
+        ),
+        h(
+          'div',
+          { style: { padding: 12, borderRadius: 10, background: 'rgba(148,163,184,0.08)' } },
+          h('div', { className: 'text-theme-muted', style: { fontSize: 12 } }, '比赛提醒开启群'),
+          h('div', { style: { fontSize: 20, fontWeight: 700 } }, String(status?.contestReminderActiveGroups ?? 0)),
+        ),
+        h(
+          'div',
+          { style: { padding: 12, borderRadius: 10, background: 'rgba(148,163,184,0.08)' } },
+          h('div', { className: 'text-theme-muted', style: { fontSize: 12 } }, '每日一题开启群'),
+          h('div', { style: { fontSize: 20, fontWeight: 700 } }, String(status?.dailyProblemActiveGroups ?? 0)),
+        ),
+        h(
+          'div',
+          { style: { padding: 12, borderRadius: 10, background: 'rgba(148,163,184,0.08)' } },
+          h('div', { className: 'text-theme-muted', style: { fontSize: 12 } }, '活跃讨论选题'),
+          h('div', { style: { fontSize: 20, fontWeight: 700 } }, String(status?.activeJudgeSessionCount ?? 0)),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { style: STYLES.rowWrap },
+      TABS.map((tab) =>
+        h(
+          'button',
+          {
+            key: tab.id,
+            type: 'button',
+            className: activeTab === tab.id ? 'btn-primary' : 'btn-glass',
+            onClick: () => setActiveTab(tab.id),
+          },
+          tab.label,
+        ),
+      ),
+    ),
+    activeTab === 'groups' ? h(GroupsTab, { status, onUpdated: () => void refresh() }) : null,
+    activeTab === 'contests' ? h(ContestsTab) : null,
+    activeTab === 'scoreboard' ? h(ScoreboardTab) : null,
+    activeTab === 'daily' ? h(DailyTab) : null,
+    activeTab === 'judge' ? h(JudgeAndLogsTab) : null,
+  )
+}
+
+function LuckyAcmSettingsPage() {
+  return h(SchemaSettings, {
+    sections: SETTINGS_SECTIONS,
+  })
+}
+
+function LuckyAcmDashboardCard() {
+  const { status, error } = useAcmStatus(15_000)
+
+  if (error) {
+    return h('div', { className: 'text-theme-muted', style: { fontSize: 13 } }, `状态读取失败：${error}`)
+  }
+  if (!status) {
+    return h('div', { className: 'text-theme-muted', style: { fontSize: 13 } }, '加载中…')
+  }
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 10, fontSize: 13 } },
+    h(
+      'div',
+      { style: STYLES.rowWrap },
+      h(Pill, { tone: status.ai?.isReady ? 'green' : 'amber' }, status.ai?.isReady ? 'AI 插件就绪' : '未接入 AI'),
+      h(Pill, { tone: 'blue' }, `订阅群 ${status.groupCount}`),
+      h(Pill, { tone: 'neutral' }, `选题中 ${status.activeJudgeSessionCount}`),
+    ),
+    h(
+      'div',
+      { className: 'text-theme-muted', style: { fontSize: 12 } },
+      `比赛提醒 ${status.contestReminderActiveGroups} 群 · 每日一题 ${status.dailyProblemActiveGroups} 群`,
+    ),
+    h(
+      'div',
+      { style: STYLES.rowWrap },
+      h(HashLink, { page: 'console', className: 'btn-primary' }, '打开控制台'),
+      h(HashLink, { page: 'settings', className: 'btn-glass' }, '插件设置'),
+    ),
+  )
+}
+
+/** @param {import('@luckylillia-dev/plugin-sdk/webui').WebUIContext} ctx */
+export default function apply(ctx) {
+  ctx.page({
+    id: 'console',
+    title: 'ACM 竞赛助手',
+    icon: 'trophy',
+    order: CONSOLE_PAGE_ORDER,
+    component: LuckyAcmConsolePage,
+  })
+  ctx.page({
+    id: 'settings',
+    title: 'LuckyACM 设置',
+    icon: 'settings',
+    component: LuckyAcmSettingsPage,
+    settings: true,
+  })
+  ctx.slot('dashboard.cards', {
+    id: 'lucky-acm-status',
+    title: 'LuckyACM 竞赛助手',
+    icon: 'trophy',
+    size: 'normal',
+    order: DASHBOARD_CARD_ORDER,
+    component: LuckyAcmDashboardCard,
+  })
+}
