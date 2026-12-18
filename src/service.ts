@@ -12,9 +12,10 @@ import {
 import { normalizeConfig, type PluginConfig } from './config.js'
 import { ContestTrackerService } from './contests/service.js'
 import { DailyProblemEngine } from './problems/daily.js'
-import { OjProblemService } from './problems/fetcher.js'
+import { OjProblemService, parseProblemReference } from './problems/fetcher.js'
 import { AcmScheduler } from './scheduler.js'
 import { ScoreboardService } from './scoreboard/service.js'
+import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import { AcmStateStore } from './state/store.js'
 import type {
   ActiveJudgeSession,
@@ -34,6 +35,7 @@ import type {
   StateBackupInfo,
   StateImportResult,
 } from './types.js'
+import { CommandRateLimiter, SingleflightMap } from './utils/concurrency.js'
 import { AcmHttpClient } from './utils/http.js'
 import { asPlainMessage, formatErrorMessage, truncateText } from './utils/text.js'
 import { getZonedDateParts } from './utils/time.js'
@@ -80,7 +82,9 @@ export class LuckyAcmService extends Service {
   readonly summarizer: ProblemSummarizer
   readonly daily: DailyProblemEngine
   readonly scheduler: AcmScheduler
+  readonly rateLimiter = new CommandRateLimiter()
   readonly pluginVersion: string
+  private readonly dailyInFlight = new SingleflightMap()
   private disposeTimer: (() => void) | null = null
   private startedAtMs = Date.now()
   private readyPromise: Promise<void> = Promise.resolve()
@@ -313,13 +317,43 @@ export class LuckyAcmService extends Service {
       this.logger.warn(`无法向群 ${groupId} 发送消息：未检测到在线机器人账号`)
       return false
     }
+    const targetChannelId = this.store.getGroup(groupId)?.channelId || groupId
     try {
-      await bot.sendMessage(groupId, asPlainMessage(text))
+      await bot.sendMessage(targetChannelId, asPlainMessage(text))
       return true
     } catch (err) {
-      this.logger.error(`向群 ${groupId} 发送消息失败`, err)
+      this.logger.error(`向群 ${groupId} (频道 ${targetChannelId}) 发送消息失败`, err)
       return false
     }
+  }
+
+  /**
+   * Singleflight-coordinated daily problem generator shared between the minute scheduler and
+   * interactive group commands so concurrent callers never pin conflicting problems on the same day.
+   */
+  async getOrGenerateDailyRecord(
+    group: GroupAcmSettings,
+    dateKey: string,
+    nowMs = Date.now(),
+  ): Promise<{ record: DailyProblemRecord; isNewlyGenerated: boolean }> {
+    const existing = this.store.getDailyProblemByDate(group.groupId, dateKey)
+    if (existing) {
+      return { record: existing, isNewlyGenerated: false }
+    }
+    return this.dailyInFlight.run(`daily:${group.groupId}:${dateKey}`, async () => {
+      const rechecked = this.store.getDailyProblemByDate(group.groupId, dateKey)
+      if (rechecked) {
+        return { record: rechecked, isNewlyGenerated: false }
+      }
+      const history = this.store.getDailyHistory(group.groupId)
+      const record = await this.daily.generateForGroup(group.dailyProblem, history, {
+        useAiSummary: this._config.dailyProblem.useAiProblemSummary,
+        maxStatementChars: this._config.judge.maxStatementChars,
+        timeZone: this._config.timezone,
+        nowMs,
+      })
+      return { record, isNewlyGenerated: true }
+    })
   }
 
   /** Updates a group's configuration structurally and persists it. */
@@ -335,7 +369,7 @@ export class LuckyAcmService extends Service {
   async configureGroupByNaturalLanguage(
     groupId: string,
     instruction: string,
-    meta: { botSid?: string; groupName?: string; dryRun?: boolean } = {},
+    meta: { channelId?: string; botSid?: string; groupName?: string; dryRun?: boolean } = {},
   ): Promise<{
     parseResult: AiConfigParseResult
     group: GroupAcmSettings
@@ -343,7 +377,10 @@ export class LuckyAcmService extends Service {
     replyText: string
   }> {
     await this.waitUntilReady()
-    const currentGroup = this.store.getOrCreateGroup(groupId, meta)
+    const currentGroup = this.store.getOrCreateGroup(groupId, {
+      ...meta,
+      persist: false,
+    })
     const parseResult = await parseNaturalLanguageConfig(this.ai, instruction, currentGroup)
 
     if (parseResult.needsClarification) {
@@ -369,6 +406,7 @@ export class LuckyAcmService extends Service {
 
     const { group, changes } = await this.store.patchGroup(groupId, {
       ...parseResult.patch,
+      ...(meta.channelId && meta.channelId !== groupId ? { channelId: meta.channelId } : {}),
       ...(meta.botSid ? { botSid: meta.botSid } : {}),
       ...(meta.groupName ? { groupName: meta.groupName } : {}),
     })
@@ -425,27 +463,31 @@ export class LuckyAcmService extends Service {
       recordHistory?: boolean
       markScheduledPush?: boolean
       botSid?: string
+      channelId?: string
       nowMs?: number
     } = {},
   ): Promise<{ record: DailyProblemRecord; message: string; sent: boolean; isCachedToday: boolean }> {
     await this.waitUntilReady()
     const group = this.store.getOrCreateGroup(groupId, {
+      channelId: options.channelId,
       botSid: options.botSid,
       persist: options.recordHistory !== false && groupId !== 'preview',
     })
     const nowMs = options.nowMs ?? Date.now()
     const todayKey = getZonedDateParts(nowMs, this._config.timezone).dateKey
-    const existingToday = this.store.getDailyProblemByDate(groupId, todayKey)
+    const shouldPersist = options.recordHistory ?? true
 
-    let record: DailyProblemRecord
-    let isCachedToday = false
+    const flightKey = options.forceRegenerate
+      ? `daily-reroll:${groupId}:${todayKey}`
+      : `daily:${groupId}:${todayKey}`
 
-    if (existingToday && !options.forceRegenerate) {
-      record = existingToday
-      isCachedToday = true
-    } else {
+    const { record, isCachedToday } = await this.dailyInFlight.run(flightKey, async () => {
+      const existingToday = this.store.getDailyProblemByDate(groupId, todayKey)
+      if (existingToday && !options.forceRegenerate) {
+        return { record: existingToday, isCachedToday: true }
+      }
       const history = this.store.getDailyHistory(groupId)
-      record = await this.daily.generateForGroup(group.dailyProblem, history, {
+      const generated = await this.daily.generateForGroup(group.dailyProblem, history, {
         modeOverride: options.modeOverride,
         extraExcludeKeys: existingToday ? [existingToday.problem.key] : [],
         extraExcludeLabels: existingToday
@@ -456,7 +498,13 @@ export class LuckyAcmService extends Service {
         timeZone: this._config.timezone,
         nowMs,
       })
-    }
+      if (shouldPersist) {
+        await this.store.recordDailyProblem(groupId, generated, {
+          markScheduledPush: Boolean(options.markScheduledPush && !options.push),
+        })
+      }
+      return { record: generated, isCachedToday: false }
+    })
 
     const message = this.daily.formatDailyProblemMessage(record, group.dailyProblem, {
       isCachedToday,
@@ -465,15 +513,9 @@ export class LuckyAcmService extends Service {
     let sent = false
     if (options.push) {
       sent = await this.sendGroupMessage(groupId, message, options.botSid ?? group.botSid)
-    }
-
-    const shouldPersist = options.recordHistory ?? true
-    if (!isCachedToday && shouldPersist) {
-      await this.store.recordDailyProblem(groupId, record, {
-        markScheduledPush: Boolean(options.markScheduledPush),
-      })
-    } else if (options.markScheduledPush && sent) {
-      await this.store.markDailyScheduledSent(groupId, todayKey)
+      if (options.markScheduledPush && sent) {
+        await this.store.markDailyScheduledSent(groupId, todayKey)
+      }
     }
 
     return { record, message, sent, isCachedToday }
@@ -526,9 +568,27 @@ export class LuckyAcmService extends Service {
   /** Queries live or group-bound ICPC / CCPC scoreboard standings. */
   async queryScoreboardForGroup(
     groupId: string | undefined,
-    options: ScoreboardQueryOptions = {},
+    options: ScoreboardQueryOptions & { allowCustomHost?: boolean } = {},
   ): Promise<{ results: ScoreboardQueryResult[]; message: string }> {
     await this.waitUntilReady()
+
+    if (options.allowCustomHost === false) {
+      const userSuppliedTargets = [options.dataBaseUrl, options.contestPath, options.contestQuery]
+      for (const raw of userSuppliedTargets) {
+        if (!raw?.trim()) continue
+        const parsed = parseXcpcioTargetInput(
+          raw,
+          this._config.scoreboard.xcpcioDataBaseUrl,
+          this._config.scoreboard.xcpcioBoardWebUrl,
+        )
+        if (parsed?.isCustomHost) {
+          throw new Error(
+            '出于安全限制，使用自定义外榜域名查榜仅限群管理员或机器人主人操作；请使用 XCPCIO 官方路径或赛事关键词。',
+          )
+        }
+      }
+    }
+
     const group = groupId ? this.store.getGroup(groupId) : undefined
     const effectiveOptions: ScoreboardQueryOptions = {
       ...options,
@@ -548,11 +608,25 @@ export class LuckyAcmService extends Service {
   async selectProblemForGroup(
     groupId: string,
     targetRef: string,
-    selector: { userId: string; userName: string; botSid?: string },
+    selector: { userId: string; userName: string; botSid?: string; channelId?: string },
+    options: { allowCustomUrl?: boolean } = {},
   ): Promise<{ session: ActiveJudgeSession; cardText: string }> {
     await this.waitUntilReady()
-    this.store.getOrCreateGroup(groupId, { botSid: selector.botSid })
     const trimmed = targetRef.trim()
+
+    if (options.allowCustomUrl === false) {
+      const parsedRef = parseProblemReference(trimmed)
+      if (parsedRef?.platform === 'custom') {
+        throw new Error(
+          '出于安全限制，使用自定义外部域名链接选题仅限群管理员或机器人主人操作；请使用 Codeforces / AtCoder / 洛谷题号或官方链接。',
+        )
+      }
+    }
+
+    this.store.getOrCreateGroup(groupId, {
+      channelId: selector.channelId,
+      botSid: selector.botSid,
+    })
 
     let problem: OjProblem
     if (/^(?:daily|today|每日一题|今日一题)$/i.test(trimmed)) {
@@ -639,13 +713,15 @@ export class LuckyAcmService extends Service {
   async judgeSolutionForGroup(
     groupId: string,
     approach: string,
-    submitter: { userId: string; userName: string; botSid?: string },
-    options: { inlineProblemRef?: string } = {},
+    submitter: { userId: string; userName: string; botSid?: string; channelId?: string },
+    options: { inlineProblemRef?: string; allowCustomUrl?: boolean } = {},
   ): Promise<{ session: ActiveJudgeSession; attempt: JudgeAttempt; replyText: string }> {
     await this.waitUntilReady()
     let session = this.store.getJudgeSession(groupId)
     if (options.inlineProblemRef?.trim()) {
-      const selected = await this.selectProblemForGroup(groupId, options.inlineProblemRef, submitter)
+      const selected = await this.selectProblemForGroup(groupId, options.inlineProblemRef, submitter, {
+        allowCustomUrl: options.allowCustomUrl,
+      })
       session = selected.session
     }
     if (!session) {

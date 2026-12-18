@@ -8,7 +8,11 @@ import type {
   ProblemStatement,
   TagMatchMode,
 } from '../types.js'
-import { assertSafePublicUrl, type AcmHttpClient } from '../utils/http.js'
+import { SingleflightMap } from '../utils/concurrency.js'
+import {
+  CUSTOM_OJ_MAX_HTTP_BYTES,
+  type AcmHttpClient,
+} from '../utils/http.js'
 import { decodeHtmlEntities, formatErrorMessage, stripHtmlToText, truncateText } from '../utils/text.js'
 import { expandToLuoguTagKeywords, getLuoguDifficultyLabel, normalizeToCfTag } from './tags.js'
 
@@ -404,9 +408,19 @@ function buildLuoguStatement(problem: NonNullable<NonNullable<LuoguProblemShowRe
  * for both daily problem pushes and AI solution judging.
  */
 export class OjProblemService {
-  private cfCache: { problems: OjProblem[]; fetchedAtMs: number } | null = null
+  private cfCache: {
+    problems: OjProblem[]
+    byKey: Map<string, OjProblem>
+    tagSets: Map<string, ReadonlySet<string>>
+    fetchedAtMs: number
+  } | null = null
   private luoguTagsCache: { tags: LuoguTagRow[]; byId: Map<number, string>; fetchedAtMs: number } | null = null
-  private atCoderCache: { problems: OjProblem[]; fetchedAtMs: number } | null = null
+  private atCoderCache: {
+    problems: OjProblem[]
+    byProblemId: Map<string, OjProblem>
+    fetchedAtMs: number
+  } | null = null
+  private readonly inflight = new SingleflightMap()
 
   constructor(
     private readonly http: AcmHttpClient,
@@ -530,51 +544,72 @@ export class OjProblemService {
     return truncateText(raw, maxChars)
   }
 
-  private async getCodeforcesCatalog(): Promise<OjProblem[]> {
+  private async getCodeforcesCatalogEntry(): Promise<{
+    problems: OjProblem[]
+    byKey: Map<string, OjProblem>
+    tagSets: Map<string, ReadonlySet<string>>
+  }> {
     const nowMs = Date.now()
     if (this.cfCache && nowMs - this.cfCache.fetchedAtMs < CF_CACHE_TTL_MS) {
-      return this.cfCache.problems
+      return this.cfCache
     }
 
-    const res = await this.http.getJson<CfProblemsetResponse>(CF_PROBLEMSET_URL)
-    if (res.status !== 'OK' || !Array.isArray(res.result?.problems)) {
-      throw new Error('Codeforces 题库 API 返回异常')
-    }
-
-    const solvedMap = new Map<string, number>()
-    for (const stat of res.result.problemStatistics ?? []) {
-      if (stat.contestId && stat.index && typeof stat.solvedCount === 'number') {
-        solvedMap.set(`${stat.contestId}${stat.index.toUpperCase()}`, stat.solvedCount)
+    return this.inflight.run('cf-catalog', async () => {
+      const innerNow = Date.now()
+      if (this.cfCache && innerNow - this.cfCache.fetchedAtMs < CF_CACHE_TTL_MS) {
+        return this.cfCache
       }
-    }
 
-    const problems: OjProblem[] = []
-    for (const p of res.result.problems) {
-      if (!p.contestId || !p.index || !p.name) continue
-      const idx = p.index.toUpperCase()
-      const problemId = `CF${p.contestId}${idx}`
-      const rawKey = `${p.contestId}${idx}`
-      problems.push({
-        key: `codeforces:${rawKey.toLowerCase()}`,
-        platform: 'codeforces',
-        problemId,
-        title: p.name,
-        url: `https://codeforces.com/problemset/problem/${p.contestId}/${idx}`,
-        ...(typeof p.rating === 'number' ? { rating: p.rating, difficultyLabel: `CF ${p.rating}` } : {}),
-        tags: Array.isArray(p.tags) ? p.tags : [],
-        solvedCount: solvedMap.get(rawKey),
+      const res = await this.http.getJson<CfProblemsetResponse>(CF_PROBLEMSET_URL, {
+        maxBytes: 24 * 1024 * 1024,
       })
-    }
+      if (res.status !== 'OK' || !Array.isArray(res.result?.problems)) {
+        throw new Error('Codeforces 题库 API 返回异常')
+      }
 
-    this.cfCache = { problems, fetchedAtMs: nowMs }
-    return problems
+      const solvedMap = new Map<string, number>()
+      for (const stat of res.result.problemStatistics ?? []) {
+        if (stat.contestId && stat.index && typeof stat.solvedCount === 'number') {
+          solvedMap.set(`${stat.contestId}${stat.index.toUpperCase()}`, stat.solvedCount)
+        }
+      }
+
+      const problems: OjProblem[] = []
+      const byKey = new Map<string, OjProblem>()
+      const tagSets = new Map<string, ReadonlySet<string>>()
+
+      for (const p of res.result.problems) {
+        if (!p.contestId || !p.index || !p.name) continue
+        const idx = p.index.toUpperCase()
+        const problemId = `CF${p.contestId}${idx}`
+        const rawKey = `${p.contestId}${idx}`
+        const key = `codeforces:${rawKey.toLowerCase()}`
+        const tags = Array.isArray(p.tags) ? p.tags : []
+        const item: OjProblem = {
+          key,
+          platform: 'codeforces',
+          problemId,
+          title: p.name,
+          url: `https://codeforces.com/problemset/problem/${p.contestId}/${idx}`,
+          ...(typeof p.rating === 'number' ? { rating: p.rating, difficultyLabel: `CF ${p.rating}` } : {}),
+          tags,
+          solvedCount: solvedMap.get(rawKey),
+        }
+        problems.push(item)
+        byKey.set(key, item)
+        tagSets.set(key, new Set(tags.map((t) => t.toLowerCase())))
+      }
+
+      this.cfCache = { problems, byKey, tagSets, fetchedAtMs: innerNow }
+      return this.cfCache
+    })
   }
 
   private async searchCodeforcesRandom(
     filter: OjSearchFilter,
     excludeSet: Set<string>,
   ): Promise<OjProblem | null> {
-    const catalog = await this.getCodeforcesCatalog()
+    const { problems: catalog, tagSets } = await this.getCodeforcesCatalogEntry()
     const normalizedTags = filter.tags.map(normalizeToCfTag).filter(Boolean)
 
     const matchList = (ignoreExclude: boolean): OjProblem[] =>
@@ -585,7 +620,8 @@ export class OjProblemService {
           if (p.rating < filter.ratingMin || p.rating > filter.ratingMax) return false
         }
         if (normalizedTags.length > 0) {
-          const pTags = new Set(p.tags.map((t) => t.toLowerCase()))
+          const pTags = tagSets.get(p.key)
+          if (!pTags) return false
           if (filter.tagMatchMode === 'all') {
             if (!normalizedTags.every((t) => pTags.has(t))) return false
           } else {
@@ -610,14 +646,20 @@ export class OjProblemService {
     if (this.luoguTagsCache && nowMs - this.luoguTagsCache.fetchedAtMs < LUOGU_TAGS_CACHE_TTL_MS) {
       return this.luoguTagsCache
     }
-    const res = await this.http.getJson<{ tags?: LuoguTagRow[] }>(LUOGU_TAGS_URL)
-    const tags = Array.isArray(res.tags) ? res.tags : []
-    const byId = new Map<number, string>()
-    for (const t of tags) {
-      byId.set(t.id, t.name)
-    }
-    this.luoguTagsCache = { tags, byId, fetchedAtMs: nowMs }
-    return this.luoguTagsCache
+    return this.inflight.run('luogu-tags', async () => {
+      const innerNow = Date.now()
+      if (this.luoguTagsCache && innerNow - this.luoguTagsCache.fetchedAtMs < LUOGU_TAGS_CACHE_TTL_MS) {
+        return this.luoguTagsCache
+      }
+      const res = await this.http.getJson<{ tags?: LuoguTagRow[] }>(LUOGU_TAGS_URL)
+      const tags = Array.isArray(res.tags) ? res.tags : []
+      const byId = new Map<number, string>()
+      for (const t of tags) {
+        byId.set(t.id, t.name)
+      }
+      this.luoguTagsCache = { tags, byId, fetchedAtMs: innerNow }
+      return this.luoguTagsCache
+    })
   }
 
   private async resolveLuoguTagIds(userTags: string[]): Promise<number[]> {
@@ -704,40 +746,55 @@ export class OjProblemService {
     return pool[Math.floor(this.rng() * pool.length)]
   }
 
-  private async getAtCoderCatalog(): Promise<OjProblem[]> {
+  private async getAtCoderCatalogEntry(): Promise<{
+    problems: OjProblem[]
+    byProblemId: Map<string, OjProblem>
+  }> {
     const nowMs = Date.now()
     if (this.atCoderCache && nowMs - this.atCoderCache.fetchedAtMs < ATCODER_CACHE_TTL_MS) {
-      return this.atCoderCache.problems
+      return this.atCoderCache
     }
-    const [problemsRaw, modelsRaw] = await Promise.all([
-      this.http.getJson<KenkooooProblemRow[]>(KENKOOOO_PROBLEMS_URL),
-      this.http.getJson<Record<string, KenkooooModelRow>>(KENKOOOO_MODELS_URL),
-    ])
-    const problems: OjProblem[] = []
-    for (const p of Array.isArray(problemsRaw) ? problemsRaw : []) {
-      if (!p.id || !p.contest_id) continue
-      const model = modelsRaw?.[p.id]
-      const rating =
-        typeof model?.difficulty === 'number' ? normalizeAtCoderDifficulty(model.difficulty) : undefined
-      problems.push({
-        key: `atcoder:${p.id.toLowerCase()}`,
-        platform: 'atcoder',
-        problemId: p.id,
-        title: p.title || p.name || p.id,
-        url: `https://atcoder.jp/contests/${p.contest_id}/tasks/${p.id}`,
-        ...(rating !== undefined ? { rating, difficultyLabel: `AtCoder ~${rating}` } : {}),
-        tags: [],
-      })
-    }
-    this.atCoderCache = { problems, fetchedAtMs: nowMs }
-    return problems
+    return this.inflight.run('atcoder-catalog', async () => {
+      const innerNow = Date.now()
+      if (this.atCoderCache && innerNow - this.atCoderCache.fetchedAtMs < ATCODER_CACHE_TTL_MS) {
+        return this.atCoderCache
+      }
+      const [problemsRaw, modelsRaw] = await Promise.all([
+        this.http.getJson<KenkooooProblemRow[]>(KENKOOOO_PROBLEMS_URL, { maxBytes: 16 * 1024 * 1024 }),
+        this.http.getJson<Record<string, KenkooooModelRow>>(KENKOOOO_MODELS_URL, {
+          maxBytes: 16 * 1024 * 1024,
+        }),
+      ])
+      const problems: OjProblem[] = []
+      const byProblemId = new Map<string, OjProblem>()
+      for (const p of Array.isArray(problemsRaw) ? problemsRaw : []) {
+        if (!p.id || !p.contest_id) continue
+        const model = modelsRaw?.[p.id]
+        const rating =
+          typeof model?.difficulty === 'number' ? normalizeAtCoderDifficulty(model.difficulty) : undefined
+        const lowerId = p.id.toLowerCase()
+        const item: OjProblem = {
+          key: `atcoder:${lowerId}`,
+          platform: 'atcoder',
+          problemId: p.id,
+          title: p.title || p.name || p.id,
+          url: `https://atcoder.jp/contests/${p.contest_id}/tasks/${p.id}`,
+          ...(rating !== undefined ? { rating, difficultyLabel: `AtCoder ~${rating}` } : {}),
+          tags: [],
+        }
+        problems.push(item)
+        byProblemId.set(lowerId, item)
+      }
+      this.atCoderCache = { problems, byProblemId, fetchedAtMs: innerNow }
+      return this.atCoderCache
+    })
   }
 
   private async searchAtCoderRandom(
     filter: OjSearchFilter,
     excludeSet: Set<string>,
   ): Promise<OjProblem | null> {
-    const catalog = await this.getAtCoderCatalog()
+    const { problems: catalog } = await this.getAtCoderCatalogEntry()
     const matchList = (ignoreExclude: boolean): OjProblem[] =>
       catalog.filter((p) => {
         if (!ignoreExclude && excludeSet.has(p.key.toLowerCase())) return false
@@ -765,12 +822,12 @@ export class OjProblemService {
       ? `https://codeforces.com/gym/${contestId}/problem/${idx}`
       : `https://codeforces.com/problemset/problem/${contestId}/${idx}`
 
-    // Try metadata from CF problemset catalog
+    // Try metadata from CF problemset catalog via O(1) index
     let meta: OjProblem | undefined
     if (!isGym) {
       try {
-        const catalog = await this.getCodeforcesCatalog()
-        meta = catalog.find((p) => p.key === `codeforces:${contestId}${idx.toLowerCase()}`)
+        const { byKey } = await this.getCodeforcesCatalogEntry()
+        meta = byKey.get(`codeforces:${contestId}${idx.toLowerCase()}`)
       } catch {
         // Non-fatal
       }
@@ -840,8 +897,8 @@ export class OjProblemService {
     let difficultyLabel: string | undefined
 
     try {
-      const catalog = await this.getAtCoderCatalog()
-      const meta = catalog.find((p) => p.problemId.toLowerCase() === problemId.toLowerCase())
+      const { byProblemId } = await this.getAtCoderCatalogEntry()
+      const meta = byProblemId.get(problemId.toLowerCase())
       if (meta) {
         title = meta.title
         rating = meta.rating
@@ -927,8 +984,9 @@ export class OjProblemService {
     if (!this.getConfig().judge.allowCustomUrl) {
       throw new Error('插件配置已禁止自定义 OJ 链接抓取，请使用 Codeforces / AtCoder / 洛谷题号。')
     }
-    const safeUrl = await assertSafePublicUrl(rawUrl)
-    const html = await this.http.getText(safeUrl.href)
+    const { text: html, finalUrl: safeUrl } = await this.http.getPublicText(rawUrl, {
+      maxBytes: CUSTOM_OJ_MAX_HTTP_BYTES,
+    })
     const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)
     const title = titleMatch ? decodeHtmlEntities(stripHtmlToText(titleMatch[1])) : safeUrl.hostname
 

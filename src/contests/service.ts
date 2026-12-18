@@ -6,6 +6,7 @@ import type {
   ContestPlatform,
   PluginLogger,
 } from '../types.js'
+import { SingleflightMap } from '../utils/concurrency.js'
 import type { AcmHttpClient } from '../utils/http.js'
 import { formatErrorMessage } from '../utils/text.js'
 import {
@@ -35,6 +36,7 @@ interface PlatformCacheEntry {
  */
 export class ContestTrackerService {
   private readonly cache = new Map<ContestPlatform, PlatformCacheEntry>()
+  private readonly inflight = new SingleflightMap()
 
   constructor(
     private readonly http: AcmHttpClient,
@@ -65,8 +67,18 @@ export class ContestTrackerService {
         if (!options.forceRefresh && cached && nowMs - cached.fetchedAtMs < ttlMs) {
           return { platform, contests: cached.contests }
         }
-        const fetched = await this.fetchSinglePlatform(platform, nowMs)
-        this.cache.set(platform, { contests: fetched, fetchedAtMs: nowMs })
+        const flightKey = options.forceRefresh ? `fresh:${platform}` : `platform:${platform}`
+        const fetched = await this.inflight.run(flightKey, async () => {
+          if (!options.forceRefresh) {
+            const rechecked = this.cache.get(platform)
+            if (rechecked && nowMs - rechecked.fetchedAtMs < ttlMs) {
+              return rechecked.contests
+            }
+          }
+          const data = await this.fetchSinglePlatform(platform, nowMs)
+          this.cache.set(platform, { contests: data, fetchedAtMs: nowMs })
+          return data
+        })
         return { platform, contests: fetched }
       }),
     )

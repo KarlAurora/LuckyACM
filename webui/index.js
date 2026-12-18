@@ -179,6 +179,27 @@ function FieldLabel({ label, children }) {
   )
 }
 
+function cloneEditableGroup(group) {
+  if (!group) return null
+  return {
+    groupId: group.groupId,
+    botSid: group.botSid || '',
+    groupName: group.groupName || '',
+    contestReminder: {
+      ...(group.contestReminder || {}),
+      platforms: [...(group.contestReminder?.platforms || [])],
+    },
+    scoreboard: {
+      ...(group.scoreboard || {}),
+      watchedKeywords: [...(group.scoreboard?.watchedKeywords || [])],
+    },
+    dailyProblem: {
+      ...(group.dailyProblem || {}),
+      tags: [...(group.dailyProblem?.tags || [])],
+    },
+  }
+}
+
 function useAcmStatus(pollMs = POLL_STATUS_MS) {
   const ctx = usePluginContext()
   const [status, setStatus] = useState(null)
@@ -195,9 +216,52 @@ function useAcmStatus(pollMs = POLL_STATUS_MS) {
   }, [ctx])
 
   useEffect(() => {
-    void refresh()
-    const timer = setInterval(() => void refresh(), pollMs)
-    return () => clearInterval(timer)
+    let cancelled = false
+    let timer = null
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      timer = setTimeout(() => {
+        void runCycle()
+      }, pollMs)
+    }
+
+    const runCycle = async () => {
+      if (cancelled) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      await refresh()
+      scheduleNext()
+    }
+
+    const onVisibilityChange = () => {
+      if (cancelled) return
+      if (document.visibilityState === 'hidden') {
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+      } else {
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        void runCycle()
+      }
+    }
+
+    void runCycle()
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [refresh, pollMs])
 
   return { status, error, refresh }
@@ -233,7 +297,7 @@ function GroupsTab({ status, onUpdated }) {
 
   useEffect(() => {
     const found = groups.find((g) => g.groupId === selectedId)
-    setDraft(found ? JSON.parse(JSON.stringify(found)) : null)
+    setDraft(cloneEditableGroup(found))
   }, [groups, selectedId])
 
   const createGroup = async () => {

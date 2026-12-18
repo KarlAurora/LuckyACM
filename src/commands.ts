@@ -1,7 +1,7 @@
 import type { Command, Context, Session } from '@luckylillia-dev/plugin-sdk'
 import { isLikelyNaturalLanguageConfigIntent } from './ai/config-parser.js'
 import { ALL_CONTEST_PLATFORMS } from './config.js'
-import { parseNumericRangeToken } from './problems/daily.js'
+import { parseNumericRangeToken, resolveRandomPickIntent } from './problems/daily.js'
 import { parseProblemReference } from './problems/fetcher.js'
 import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import type { LuckyAcmService } from './service.js'
@@ -10,6 +10,9 @@ import { asPlainMessage, formatErrorMessage, stripSatoriMarkup } from './utils/t
 import { normalizePushTime } from './utils/time.js'
 
 const VALID_PLATFORM_SET = new Set<ContestPlatform>(ALL_CONTEST_PLATFORMS)
+const FRESH_COOLDOWN_MS = 15_000
+const AI_USER_COOLDOWN_MS = 10_000
+const AI_GROUP_MAX_CONCURRENCY = 2
 
 type MemberRoleVerdict = 'admin' | 'member' | 'unknown'
 
@@ -298,6 +301,75 @@ export async function hasGroupAdminPermission(
   return false
 }
 
+/**
+ * Checks whether the current session is allowed to fetch arbitrary custom external domains
+ * (custom OJ URLs or self-hosted XCPCIO hosts). Strictly restricted to group admins/owners
+ * or bot owners (non-owner private/direct chats are denied).
+ */
+export async function hasCustomDomainPermission(
+  ctx: Context,
+  session: Session,
+  logger?: PluginLogger,
+): Promise<boolean> {
+  if (isBotOwnerSession(ctx, session)) return true
+  if (session.isDirect) return false
+  if (!session.guildId && session.channelId?.startsWith('private:')) return false
+  return hasGroupAdminPermission(ctx, session, logger)
+}
+
+function getUserKey(session: Session): string {
+  return String(session.userId ?? session.event?.user?.id ?? 'unknown')
+}
+
+function formatWaitSeconds(remainMs: number): number {
+  return Math.max(1, Math.ceil(remainMs / 1000))
+}
+
+function checkFreshRefreshCooldown(
+  service: LuckyAcmService,
+  ctx: Context,
+  session: Session,
+  scopeKey: string,
+): string | null {
+  if (isBotOwnerSession(ctx, session)) return null
+  const remainMs = service.rateLimiter.tryConsumeCooldown(`fresh:${scopeKey}`, FRESH_COOLDOWN_MS)
+  if (remainMs > 0) {
+    return `⏳ 强制刷新冷却中，请 ${formatWaitSeconds(remainMs)} 秒后再试（或去掉 -f 直接查询缓存结果）。`
+  }
+  return null
+}
+
+async function runWithAiRateLimit<T>(
+  service: LuckyAcmService,
+  bucket: string,
+  groupId: string,
+  userId: string,
+  fn: () => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; message: string }> {
+  const remainMs = service.rateLimiter.tryConsumeCooldown(
+    `ai:${bucket}:${groupId}:${userId}`,
+    AI_USER_COOLDOWN_MS,
+  )
+  if (remainMs > 0) {
+    return {
+      ok: false,
+      message: `⏳ AI 指令冷却中，请 ${formatWaitSeconds(remainMs)} 秒后再试。`,
+    }
+  }
+  const release = service.rateLimiter.tryAcquireSlot(`ai-group:${groupId}`, AI_GROUP_MAX_CONCURRENCY)
+  if (!release) {
+    return {
+      ok: false,
+      message: `⏳ 本群当前已有 ${AI_GROUP_MAX_CONCURRENCY} 个 AI 请求正在处理，请稍候再试。`,
+    }
+  }
+  try {
+    return { ok: true, value: await fn() }
+  } finally {
+    release()
+  }
+}
+
 function parsePlatformsArg(raw: string): ContestPlatform[] {
   const aliases: Record<string, ContestPlatform> = {
     cf: 'codeforces',
@@ -377,7 +449,9 @@ export function registerAcmCommands(
         if (text === 'status' || text === '状态') {
           await service.waitUntilReady()
           const group = service.store.getOrCreateGroup(getGroupKey(session), {
+            channelId: session.channelId,
             botSid: session.bot.sid,
+            persist: false,
           })
           const aiStatus = service.ai.getStatus()
           return asPlainMessage(
@@ -400,7 +474,11 @@ export function registerAcmCommands(
         await service.waitUntilReady()
         const action = typeof rawAction === 'string' ? stripSatoriMarkup(rawAction) : ''
         const groupId = getGroupKey(session)
-        const group = service.store.getOrCreateGroup(groupId, { botSid: session.bot.sid })
+        const group = service.store.getOrCreateGroup(groupId, {
+          channelId: session.channelId,
+          botSid: session.bot.sid,
+          persist: false,
+        })
 
         // Quick toggle subcommands: `on [08:30]` / `off`
         const toggleMatch = /^(on|开启|打开|off|关闭)(?:\s+(.+))?$/i.exec(action)
@@ -418,6 +496,7 @@ export function registerAcmCommands(
             return asPlainMessage(`无法识别提醒时间「${timeArg}」，请使用如 08:30 或 早上8点半。`)
           }
           const { changes } = await service.updateGroupConfig(groupId, {
+            channelId: session.channelId,
             botSid: session.bot.sid,
             contestReminder: {
               enabled: enable,
@@ -437,6 +516,15 @@ export function registerAcmCommands(
               ? parsePlatformsArg(options.platforms)
               : group.contestReminder.platforms
           const forceRefresh = Boolean(options.fresh)
+          if (forceRefresh) {
+            const limited = checkFreshRefreshCooldown(
+              service,
+              ctx,
+              session,
+              `contest:${[...platforms].sort().join(',')}`,
+            )
+            if (limited) return asPlainMessage(limited)
+          }
           const daysNum = Number(options.days)
           const wantUpcoming =
             (Number.isFinite(daysNum) && daysNum > 0) || /^(?:upcoming|近期|未来|全部)$/i.test(action)
@@ -480,12 +568,24 @@ export function registerAcmCommands(
       .action(async ({ session, options }, rawArg) => {
         const arg = typeof rawArg === 'string' ? stripSatoriMarkup(rawArg) : ''
         const groupId = getGroupKey(session)
+        const forceRefresh = Boolean(options.fresh)
+        const contestQuery = typeof options.contest === 'string' ? options.contest : undefined
+
+        if (forceRefresh) {
+          const limited = checkFreshRefreshCooldown(
+            service,
+            ctx,
+            session,
+            `board:${contestQuery || groupId}`,
+          )
+          if (limited) return asPlainMessage(limited)
+        }
 
         try {
           if (options.list || /^(?:list|列表|赛事)$/i.test(arg)) {
             const list = await service.scoreboard.listContests({
               limit: 12,
-              forceRefresh: Boolean(options.fresh),
+              forceRefresh,
             })
             return asPlainMessage(service.scoreboard.formatContestListMessage(list))
           }
@@ -495,7 +595,7 @@ export function registerAcmCommands(
             const list = await service.scoreboard.listContests({
               keyword: kw,
               limit: 12,
-              forceRefresh: Boolean(options.fresh),
+              forceRefresh,
             })
             return asPlainMessage(
               service.scoreboard.formatContestListMessage(list, {
@@ -504,11 +604,24 @@ export function registerAcmCommands(
             )
           }
 
+          let allowCustomHost = true
+          if (contestQuery) {
+            const parsed = parseXcpcioTargetInput(
+              contestQuery,
+              service.config.scoreboard.xcpcioDataBaseUrl,
+              service.config.scoreboard.xcpcioBoardWebUrl,
+            )
+            if (parsed?.isCustomHost) {
+              allowCustomHost = await hasCustomDomainPermission(ctx, session, service.logger)
+            }
+          }
+
           const topNum = /^\d+$/.test(arg) ? Number(arg) : Number(options.top)
           const { message } = await service.queryScoreboardForGroup(groupId, {
-            contestQuery: typeof options.contest === 'string' ? options.contest : undefined,
+            contestQuery,
             limit: Number.isFinite(topNum) && topNum > 0 ? topNum : undefined,
-            forceRefresh: Boolean(options.fresh),
+            forceRefresh,
+            allowCustomHost,
           })
           return asPlainMessage(message)
         } catch (err) {
@@ -531,17 +644,42 @@ export function registerAcmCommands(
         const keyword = typeof rawKeyword === 'string' ? stripSatoriMarkup(rawKeyword) : ''
         const groupId = getGroupKey(session)
         const group = service.store.getGroup(groupId)
+        const forceRefresh = Boolean(options.fresh)
+        const contestQuery = typeof options.contest === 'string' ? options.contest : undefined
+
+        if (forceRefresh) {
+          const limited = checkFreshRefreshCooldown(
+            service,
+            ctx,
+            session,
+            `rank:${contestQuery || groupId}`,
+          )
+          if (limited) return asPlainMessage(limited)
+        }
 
         try {
+          let allowCustomHost = true
+          if (contestQuery) {
+            const parsed = parseXcpcioTargetInput(
+              contestQuery,
+              service.config.scoreboard.xcpcioDataBaseUrl,
+              service.config.scoreboard.xcpcioBoardWebUrl,
+            )
+            if (parsed?.isCustomHost) {
+              allowCustomHost = await hasCustomDomainPermission(ctx, session, service.logger)
+            }
+          }
+
           // If user didn't supply keyword, check group's watched keywords first
           const effectiveKeyword = keyword || group?.scoreboard.watchedKeywords[0] || ''
           const limitNum = Number(options.limit)
           const { message } = await service.queryScoreboardForGroup(groupId, {
             keyword: effectiveKeyword,
-            contestQuery: typeof options.contest === 'string' ? options.contest : undefined,
+            contestQuery,
             officialOnly: Boolean(options.official),
             limit: Number.isFinite(limitNum) && limitNum > 0 ? limitNum : undefined,
-            forceRefresh: Boolean(options.fresh),
+            forceRefresh,
+            allowCustomHost,
           })
           return asPlainMessage(message)
         } catch (err) {
@@ -563,7 +701,11 @@ export function registerAcmCommands(
         const groupId = getGroupKey(session)
 
         if (!target) {
-          const group = service.store.getOrCreateGroup(groupId, { botSid: session.bot.sid })
+          const group = service.store.getOrCreateGroup(groupId, {
+            channelId: session.channelId,
+            botSid: session.bot.sid,
+            persist: false,
+          })
           return asPlainMessage(
             group.scoreboard.boundContestPath
               ? `📌 本群当前绑定外榜：${group.scoreboard.boundContestName || group.scoreboard.boundContestPath}\n路径：${group.scoreboard.boundContestPath}\n发送「绑定外榜 clear」可恢复自动检测进行中赛事。`
@@ -573,6 +715,7 @@ export function registerAcmCommands(
 
         if (/^(?:clear|unbind|reset|解绑|清除|取消)$/i.test(target)) {
           await service.updateGroupConfig(groupId, {
+            channelId: session.channelId,
             botSid: session.bot.sid,
             scoreboard: {
               boundContestPath: '',
@@ -589,6 +732,11 @@ export function registerAcmCommands(
             service.config.scoreboard.xcpcioDataBaseUrl,
             service.config.scoreboard.xcpcioBoardWebUrl,
           )
+          if (parsed?.isCustomHost && !(await hasCustomDomainPermission(ctx, session, service.logger))) {
+            return asPlainMessage(
+              '❌ 出于安全限制，绑定自定义外榜域名仅限群管理员或机器人主人操作。',
+            )
+          }
           const targets = await service.scoreboard.resolveContestTargets({
             contestPath: parsed?.path,
             dataBaseUrl: parsed?.isCustomHost ? parsed.dataBaseUrl : undefined,
@@ -599,6 +747,7 @@ export function registerAcmCommands(
           }
           const chosen = targets[0]
           await service.updateGroupConfig(groupId, {
+            channelId: session.channelId,
             botSid: session.bot.sid,
             scoreboard: {
               boundContestPath: chosen.path,
@@ -627,7 +776,11 @@ export function registerAcmCommands(
         await service.waitUntilReady()
         const action = typeof rawAction === 'string' ? stripSatoriMarkup(rawAction) : ''
         const groupId = getGroupKey(session)
-        const group = service.store.getOrCreateGroup(groupId, { botSid: session.bot.sid })
+        const group = service.store.getOrCreateGroup(groupId, {
+          channelId: session.channelId,
+          botSid: session.bot.sid,
+          persist: false,
+        })
 
         if (/^(?:status|状态|配置)$/i.test(action)) {
           return asPlainMessage(service.formatGroupConfigSummary(group))
@@ -662,6 +815,7 @@ export function registerAcmCommands(
             return asPlainMessage(`无法识别推送时间「${timeArg}」，请使用如 09:00 或 早上9点。`)
           }
           const { changes } = await service.updateGroupConfig(groupId, {
+            channelId: session.channelId,
             botSid: session.bot.sid,
             dailyProblem: {
               enabled: enable,
@@ -695,13 +849,30 @@ export function registerAcmCommands(
               : options.oj || modeHint === 'oj' || /^oj$/i.test(action)
                 ? 'oj-search'
                 : undefined
-          const { message } = await service.generateDailyProblemForGroup(groupId, {
-            modeOverride,
-            forceRegenerate,
-            push: false,
-            recordHistory: true,
-            botSid: session.bot.sid,
-          })
+          const effectiveMode = modeOverride ?? group.dailyProblem.mode
+          const willCallAi =
+            effectiveMode === 'ai-generate' && (forceRegenerate || !service.store.getLatestDailyProblem(groupId))
+          const runDaily = () =>
+            service.generateDailyProblemForGroup(groupId, {
+              modeOverride,
+              forceRegenerate,
+              push: false,
+              recordHistory: true,
+              botSid: session.bot.sid,
+              channelId: session.channelId,
+            })
+          if (willCallAi) {
+            const limited = await runWithAiRateLimit(
+              service,
+              'daily',
+              groupId,
+              getUserKey(session),
+              runDaily,
+            )
+            if (!limited.ok) return asPlainMessage(limited.message)
+            return asPlainMessage(limited.value.message)
+          }
+          const { message } = await runDaily()
           return asPlainMessage(message)
         } catch (err) {
           return asPlainMessage(`❌ 获取每日一题失败：${formatErrorMessage(err)}`)
@@ -768,23 +939,41 @@ export function registerAcmCommands(
         }
 
         const mode: RandomPickMode = options.ai ? 'ai-nl' : options.oj ? 'oj-tag' : 'auto'
+        const pickReq = {
+          query,
+          mode,
+          source,
+          tags,
+          tagMatchMode: options.all ? ('all' as const) : undefined,
+          ratingMin,
+          ratingMax,
+          luoguDifficultyMin,
+          luoguDifficultyMax,
+        }
+
+        await service.waitUntilReady()
+        const group = service.store.getOrCreateGroup(groupId, {
+          channelId: session.channelId,
+          botSid: session.bot.sid,
+          persist: false,
+        })
+        const resolvedIntent = resolveRandomPickIntent(pickReq, group.dailyProblem)
+        const runPick = () =>
+          service.pickRandomProblemForGroup(groupId, pickReq, { botSid: session.bot.sid })
 
         try {
-          const { message } = await service.pickRandomProblemForGroup(
-            groupId,
-            {
-              query,
-              mode,
-              source,
-              tags,
-              tagMatchMode: options.all ? 'all' : undefined,
-              ratingMin,
-              ratingMax,
-              luoguDifficultyMin,
-              luoguDifficultyMax,
-            },
-            { botSid: session.bot.sid },
-          )
+          if (resolvedIntent.resolvedMode === 'ai-nl') {
+            const limited = await runWithAiRateLimit(
+              service,
+              'random',
+              groupId,
+              getUserKey(session),
+              runPick,
+            )
+            if (!limited.ok) return asPlainMessage(limited.message)
+            return asPlainMessage(limited.value.message)
+          }
+          const { message } = await runPick()
           return asPlainMessage(message)
         } catch (err) {
           return asPlainMessage(`❌ 随机推题失败：${formatErrorMessage(err)}`)
@@ -805,7 +994,11 @@ export function registerAcmCommands(
         let instruction = typeof rawInstruction === 'string' ? stripSatoriMarkup(rawInstruction) : ''
 
         if (!instruction) {
-          const group = service.store.getOrCreateGroup(groupId, { botSid: session.bot.sid })
+          const group = service.store.getOrCreateGroup(groupId, {
+            channelId: session.channelId,
+            botSid: session.bot.sid,
+            persist: false,
+          })
           await session.send(
             asPlainMessage(
               [
@@ -825,10 +1018,19 @@ export function registerAcmCommands(
         }
 
         try {
-          const { replyText } = await service.configureGroupByNaturalLanguage(groupId, instruction, {
-            botSid: session.bot.sid,
-          })
-          return asPlainMessage(replyText)
+          const limited = await runWithAiRateLimit(
+            service,
+            'config',
+            groupId,
+            getUserKey(session),
+            () =>
+              service.configureGroupByNaturalLanguage(groupId, instruction, {
+                channelId: session.channelId,
+                botSid: session.bot.sid,
+              }),
+          )
+          if (!limited.ok) return asPlainMessage(limited.message)
+          return asPlainMessage(limited.value.replyText)
         } catch (err) {
           return asPlainMessage(`❌ AI 配置解析失败：${formatErrorMessage(err)}`)
         }
@@ -873,11 +1075,22 @@ export function registerAcmCommands(
         }
 
         try {
-          const { cardText } = await service.selectProblemForGroup(groupId, target, {
-            userId: session.userId ?? 'unknown',
-            userName: getDisplayName(session),
-            botSid: session.bot.sid,
-          })
+          const parsedTarget = parseProblemReference(target)
+          let allowCustomUrl = true
+          if (parsedTarget?.platform === 'custom') {
+            allowCustomUrl = await hasCustomDomainPermission(ctx, session, service.logger)
+          }
+          const { cardText } = await service.selectProblemForGroup(
+            groupId,
+            target,
+            {
+              userId: session.userId ?? 'unknown',
+              userName: getDisplayName(session),
+              botSid: session.bot.sid,
+              channelId: session.channelId,
+            },
+            { allowCustomUrl },
+          )
           return asPlainMessage(cardText)
         } catch (err) {
           return asPlainMessage(`❌ 选题失败：${formatErrorMessage(err)}`)
@@ -916,17 +1129,35 @@ export function registerAcmCommands(
         }
 
         try {
-          const { replyText } = await service.judgeSolutionForGroup(
+          let allowCustomUrl = true
+          if (inlineProblemRef && parseProblemReference(inlineProblemRef)?.platform === 'custom') {
+            allowCustomUrl = await hasCustomDomainPermission(ctx, session, service.logger)
+            if (!allowCustomUrl) {
+              return asPlainMessage(
+                '❌ 做法判定失败：出于安全限制，使用自定义外部域名链接选题仅限群管理员或机器人主人操作；请使用 Codeforces / AtCoder / 洛谷题号或官方链接。',
+              )
+            }
+          }
+          const limited = await runWithAiRateLimit(
+            service,
+            'judge',
             groupId,
-            approach,
-            {
-              userId: session.userId ?? 'unknown',
-              userName: getDisplayName(session),
-              botSid: session.bot.sid,
-            },
-            { inlineProblemRef },
+            getUserKey(session),
+            () =>
+              service.judgeSolutionForGroup(
+                groupId,
+                approach,
+                {
+                  userId: session.userId ?? 'unknown',
+                  userName: getDisplayName(session),
+                  botSid: session.bot.sid,
+                  channelId: session.channelId,
+                },
+                { inlineProblemRef, allowCustomUrl },
+              ),
           )
-          return asPlainMessage(replyText)
+          if (!limited.ok) return asPlainMessage(limited.message)
+          return asPlainMessage(limited.value.replyText)
         } catch (err) {
           return asPlainMessage(`❌ 做法判定失败：${formatErrorMessage(err)}`)
         }
@@ -943,8 +1174,15 @@ export function registerAcmCommands(
         const num = Number(rawLevel)
         const level: 1 | 2 | 3 = num === 2 ? 2 : num === 3 ? 3 : 1
         try {
-          const text = await service.getHintForGroup(groupId, level)
-          return asPlainMessage(text)
+          const limited = await runWithAiRateLimit(
+            service,
+            'hint',
+            groupId,
+            getUserKey(session),
+            () => service.getHintForGroup(groupId, level),
+          )
+          if (!limited.ok) return asPlainMessage(limited.message)
+          return asPlainMessage(limited.value)
         } catch (err) {
           return asPlainMessage(`❌ 获取提示失败：${formatErrorMessage(err)}`)
         }
@@ -959,7 +1197,9 @@ export function registerAcmCommands(
       .action(async ({ session }) => {
         await service.waitUntilReady()
         const group = service.store.getOrCreateGroup(getGroupKey(session), {
+          channelId: session.channelId,
           botSid: session.bot.sid,
+          persist: false,
         })
         const aiStatus = service.ai.getStatus()
         const persist = service.store.getPersistenceInfo()
@@ -990,10 +1230,19 @@ export function registerAcmCommands(
     }
 
     try {
-      const { replyText } = await service.configureGroupByNaturalLanguage(getGroupKey(session), text, {
-        botSid: session.bot.sid,
-      })
-      await session.reply(asPlainMessage(replyText))
+      const groupId = getGroupKey(session)
+      const limited = await runWithAiRateLimit(
+        service,
+        'config',
+        groupId,
+        getUserKey(session),
+        () =>
+          service.configureGroupByNaturalLanguage(groupId, text, {
+            channelId: session.channelId,
+            botSid: session.bot.sid,
+          }),
+      )
+      await session.reply(asPlainMessage(limited.ok ? limited.value.replyText : limited.message))
     } catch (err) {
       await session.reply(asPlainMessage(`❌ AI 解析配置失败：${formatErrorMessage(err)}`))
     }

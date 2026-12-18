@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { ALL_CONTEST_PLATFORMS, type PluginConfig } from '../config.js'
@@ -10,28 +9,39 @@ import type {
   GroupAcmSettings,
   GroupConfigPatch,
   JudgeAttempt,
+  JudgeResult,
+  JudgeVerdict,
   LogEntry,
+  OjPlatform,
+  OjProblem,
   PersistedSummaryEntry,
   PluginLogger,
+  ProblemSample,
+  ProblemStatement,
   RandomPickRecord,
   StateBackupInfo,
   StateImportResult,
   StateMeta,
 } from '../types.js'
 import { atomicWriteJson, readJsonFileSafely } from '../utils/storage.js'
-import { formatErrorMessage } from '../utils/text.js'
+import { formatErrorMessage, truncateText } from '../utils/text.js'
 import { normalizePushTime } from '../utils/time.js'
 
 export const STATE_SCHEMA_VERSION = 1
 const MAX_LOG_ENTRIES = 200
+const MAX_PERSISTED_GROUPS = 2000
 const MAX_ALERTED_CONTEST_KEYS = 80
 const MAX_RANDOM_HISTORY_PER_GROUP = 40
 const MAX_SUMMARY_CACHE_ENTRIES = 200
 const MAX_BACKUP_FILES = 20
+const MAX_PERSISTED_RAW_TEXT_CHARS = 800
+const BACKUP_COPY_MIN_INTERVAL_MS = 60_000
 const BACKUPS_SUBDIR = 'backups'
 const BACKUP_FILENAME_RE = /^[A-Za-z0-9._-]+\.json$/
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const EPHEMERAL_GROUP_IDS = new Set(['preview'])
+const VALID_OJ_PLATFORMS = new Set<OjPlatform>(['codeforces', 'atcoder', 'luogu', 'custom'])
+const VALID_VERDICTS = new Set<JudgeVerdict>(['AC', 'PARTIAL', 'TLE_MLE', 'WA', 'UNCLEAR'])
 
 const VALID_PLATFORMS = new Set<ContestPlatform>(ALL_CONTEST_PLATFORMS)
 
@@ -75,11 +85,200 @@ function formatBackupTimestamp(nowMs: number): string {
 }
 
 function mapToRecord<T>(map: Map<string, T>): Record<string, T> {
-  const out: Record<string, T> = {}
+  const out = Object.create(null) as Record<string, T>
   for (const [key, value] of map.entries()) {
+    if (!isSafeKey(key)) continue
     out[key] = value
   }
   return out
+}
+
+function hydrateStatement(raw: unknown): ProblemStatement | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const st = raw as Partial<ProblemStatement>
+  const description = typeof st.description === 'string' ? st.description : ''
+  if (!description && typeof st.background !== 'string') return undefined
+  const samples: ProblemSample[] = Array.isArray(st.samples)
+    ? st.samples
+        .filter((s): s is ProblemSample => Boolean(s && typeof s === 'object'))
+        .slice(0, 6)
+        .map((s) => ({
+          input: typeof s.input === 'string' ? s.input : String(s.input ?? ''),
+          output: typeof s.output === 'string' ? s.output : String(s.output ?? ''),
+        }))
+    : []
+  return {
+    title: typeof st.title === 'string' && st.title.trim() ? st.title : 'Problem',
+    ...(typeof st.timeLimit === 'string' && st.timeLimit ? { timeLimit: st.timeLimit } : {}),
+    ...(typeof st.memoryLimit === 'string' && st.memoryLimit ? { memoryLimit: st.memoryLimit } : {}),
+    ...(typeof st.background === 'string' && st.background ? { background: st.background } : {}),
+    description,
+    ...(typeof st.inputFormat === 'string' && st.inputFormat ? { inputFormat: st.inputFormat } : {}),
+    ...(typeof st.outputFormat === 'string' && st.outputFormat ? { outputFormat: st.outputFormat } : {}),
+    samples,
+    ...(typeof st.hint === 'string' && st.hint ? { hint: st.hint } : {}),
+    sourceLabel: typeof st.sourceLabel === 'string' && st.sourceLabel ? st.sourceLabel : 'OJ',
+    ...(typeof st.language === 'string' && st.language ? { language: st.language } : {}),
+  }
+}
+
+function hydrateProblem(raw: unknown, options: { keepStatement: boolean }): OjProblem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const p = raw as Partial<OjProblem>
+  const problemId = typeof p.problemId === 'string' ? p.problemId.trim() : ''
+  const key = typeof p.key === 'string' && p.key.trim() ? p.key.trim() : problemId.toLowerCase()
+  if (!key) return null
+  const platform: OjPlatform = VALID_OJ_PLATFORMS.has(p.platform as OjPlatform)
+    ? (p.platform as OjPlatform)
+    : 'custom'
+  const tags = Array.isArray(p.tags)
+    ? [...new Set(p.tags.map((t) => String(t ?? '').trim()).filter(Boolean))].slice(0, 20)
+    : []
+  const statement = options.keepStatement ? hydrateStatement(p.statement) : undefined
+
+  return {
+    key,
+    platform,
+    problemId: problemId || key,
+    title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : problemId || key,
+    url: typeof p.url === 'string' ? p.url.trim() : '',
+    ...(typeof p.rating === 'number' && Number.isFinite(p.rating) ? { rating: Math.round(p.rating) } : {}),
+    ...(typeof p.difficultyLabel === 'string' && p.difficultyLabel.trim()
+      ? { difficultyLabel: p.difficultyLabel.trim() }
+      : {}),
+    tags,
+    ...(typeof p.solvedCount === 'number' && Number.isFinite(p.solvedCount)
+      ? { solvedCount: Math.max(0, Math.round(p.solvedCount)) }
+      : {}),
+    ...(statement ? { statement } : {}),
+    ...(typeof p.statementSummary === 'string' && p.statementSummary.trim()
+      ? { statementSummary: p.statementSummary.trim() }
+      : {}),
+    ...(p.summarySource === 'ai' || p.summarySource === 'fallback'
+      ? { summarySource: p.summarySource }
+      : {}),
+  }
+}
+
+function slimDailyRecord(rec: DailyProblemRecord): DailyProblemRecord | null {
+  if (!rec || typeof rec !== 'object' || typeof rec.dateKey !== 'string' || !rec.dateKey.trim()) {
+    return null
+  }
+  const problem = hydrateProblem(rec.problem, { keepStatement: false })
+  if (!problem) return null
+  return {
+    dateKey: rec.dateKey.trim(),
+    pushedAtMs:
+      typeof rec.pushedAtMs === 'number' && Number.isFinite(rec.pushedAtMs)
+        ? rec.pushedAtMs
+        : Date.now(),
+    mode: rec.mode === 'ai-generate' ? 'ai-generate' : 'oj-search',
+    problem,
+    ...(typeof rec.aiReason === 'string' && rec.aiReason ? { aiReason: rec.aiReason } : {}),
+    ...(typeof rec.aiSummary === 'string' && rec.aiSummary ? { aiSummary: rec.aiSummary } : {}),
+    ...(rec.summarySource === 'ai' || rec.summarySource === 'fallback'
+      ? { summarySource: rec.summarySource }
+      : {}),
+    ...(typeof rec.verified === 'boolean' ? { verified: rec.verified } : {}),
+    ...(typeof rec.usedBackend === 'string' && rec.usedBackend ? { usedBackend: rec.usedBackend } : {}),
+  }
+}
+
+function slimRandomRecord(rec: RandomPickRecord): RandomPickRecord | null {
+  if (!rec || typeof rec !== 'object') return null
+  const problem = hydrateProblem(rec.problem, { keepStatement: false })
+  if (!problem) return null
+  return {
+    pickedAtMs:
+      typeof rec.pickedAtMs === 'number' && Number.isFinite(rec.pickedAtMs)
+        ? rec.pickedAtMs
+        : Date.now(),
+    mode: rec.mode === 'ai-nl' ? 'ai-nl' : 'oj-tag',
+    queryLabel: typeof rec.queryLabel === 'string' ? rec.queryLabel : '',
+    problem,
+    ...(typeof rec.aiReason === 'string' && rec.aiReason ? { aiReason: rec.aiReason } : {}),
+    ...(typeof rec.aiSummary === 'string' && rec.aiSummary ? { aiSummary: rec.aiSummary } : {}),
+    ...(rec.summarySource === 'ai' || rec.summarySource === 'fallback'
+      ? { summarySource: rec.summarySource }
+      : {}),
+    ...(typeof rec.verified === 'boolean' ? { verified: rec.verified } : {}),
+    ...(typeof rec.usedBackend === 'string' && rec.usedBackend ? { usedBackend: rec.usedBackend } : {}),
+  }
+}
+
+function sanitizeJudgeAttempt(raw: unknown): JudgeAttempt | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const a = raw as Partial<JudgeAttempt>
+  const resRaw = a.result as Partial<JudgeResult> | undefined
+  if (!resRaw || typeof resRaw !== 'object') return null
+  const verdict: JudgeVerdict = VALID_VERDICTS.has(resRaw.verdict as JudgeVerdict)
+    ? (resRaw.verdict as JudgeVerdict)
+    : 'UNCLEAR'
+  const toStrList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.map((x) => String(x ?? '').trim()).filter(Boolean).slice(0, 8) : []
+
+  const result: JudgeResult = {
+    verdict,
+    score:
+      typeof resRaw.score === 'number' && Number.isFinite(resRaw.score)
+        ? clamp(resRaw.score, 0, 100)
+        : 0,
+    ...(typeof resRaw.timeComplexity === 'string' && resRaw.timeComplexity
+      ? { timeComplexity: resRaw.timeComplexity }
+      : {}),
+    ...(typeof resRaw.spaceComplexity === 'string' && resRaw.spaceComplexity
+      ? { spaceComplexity: resRaw.spaceComplexity }
+      : {}),
+    summary: typeof resRaw.summary === 'string' ? resRaw.summary : '',
+    strengths: toStrList(resRaw.strengths),
+    issues: toStrList(resRaw.issues),
+    ...(typeof resRaw.counterexample === 'string' && resRaw.counterexample
+      ? { counterexample: resRaw.counterexample }
+      : {}),
+    ...(typeof resRaw.hint === 'string' && resRaw.hint ? { hint: resRaw.hint } : {}),
+    rawText:
+      typeof resRaw.rawText === 'string'
+        ? truncateText(resRaw.rawText, MAX_PERSISTED_RAW_TEXT_CHARS)
+        : '',
+    usedBackend: typeof resRaw.usedBackend === 'string' ? resRaw.usedBackend : 'unknown',
+    statementVerified: Boolean(resRaw.statementVerified),
+  }
+
+  return {
+    id: typeof a.id === 'string' && a.id.trim() ? a.id.trim() : `att-${Date.now()}`,
+    userId: typeof a.userId === 'string' ? a.userId : 'unknown',
+    userName: typeof a.userName === 'string' ? a.userName : '匿名成员',
+    approach: typeof a.approach === 'string' ? a.approach : '',
+    result,
+    submittedAtMs:
+      typeof a.submittedAtMs === 'number' && Number.isFinite(a.submittedAtMs)
+        ? a.submittedAtMs
+        : Date.now(),
+  }
+}
+
+function hydrateJudgeSession(raw: unknown, maxAttempts: number): ActiveJudgeSession | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const s = raw as Partial<ActiveJudgeSession>
+  const problem = hydrateProblem(s.problem, { keepStatement: true })
+  if (!problem) return null
+  const attempts = Array.isArray(s.attempts)
+    ? s.attempts
+        .map(sanitizeJudgeAttempt)
+        .filter((x): x is JudgeAttempt => x !== null)
+        .slice(0, maxAttempts)
+    : []
+  return {
+    problem,
+    selectedByUserId: typeof s.selectedByUserId === 'string' ? s.selectedByUserId : 'unknown',
+    selectedByUserName: typeof s.selectedByUserName === 'string' ? s.selectedByUserName : '匿名成员',
+    selectedAtMs:
+      typeof s.selectedAtMs === 'number' && Number.isFinite(s.selectedAtMs)
+        ? s.selectedAtMs
+        : Date.now(),
+    statementLoaded: Boolean(s.statementLoaded ?? problem.statement),
+    attempts,
+  }
 }
 
 function mergeDailyRecords(
@@ -88,8 +287,9 @@ function mergeDailyRecords(
   limit: number,
 ): DailyProblemRecord[] {
   const byDate = new Map<string, DailyProblemRecord>()
-  for (const rec of [...secondary, ...primary]) {
-    if (!rec || typeof rec !== 'object' || !rec.dateKey || !rec.problem) continue
+  for (const raw of [...secondary, ...primary]) {
+    const rec = slimDailyRecord(raw)
+    if (!rec) continue
     const existing = byDate.get(rec.dateKey)
     if (!existing || (rec.pushedAtMs ?? 0) >= (existing.pushedAtMs ?? 0)) {
       byDate.set(rec.dateKey, rec)
@@ -106,8 +306,9 @@ function mergeRandomRecords(
   limit: number,
 ): RandomPickRecord[] {
   const seen = new Map<string, RandomPickRecord>()
-  for (const rec of [...secondary, ...primary]) {
-    if (!rec || typeof rec !== 'object' || !rec.problem?.key) continue
+  for (const raw of [...secondary, ...primary]) {
+    const rec = slimRandomRecord(raw)
+    if (!rec) continue
     const key = `${rec.pickedAtMs ?? 0}:${rec.problem.key}`
     seen.set(key, rec)
   }
@@ -140,8 +341,17 @@ export class AcmStateStore {
   private dataDir: string | null = null
   private hasLoadedFromDisk = false
   private lastSavedAtMs: number | null = null
-  private saveQueue: Promise<void> = Promise.resolve()
   private readonly writeGen = new Map<PersistFileKey, number>()
+  private readonly fileChains = new Map<PersistFileKey, Promise<void>>()
+  private readonly pendingBuilders = new Map<
+    PersistFileKey,
+    { fileName: string; build: () => unknown; gen: number }
+  >()
+  private readonly activeFileDrains = new Set<PersistFileKey>()
+  private readonly backupMetaCache = new Map<
+    string,
+    { mtimeMs: number; sizeBytes: number; info: StateBackupInfo }
+  >()
 
   constructor(
     private getConfig: () => PluginConfig,
@@ -238,8 +448,11 @@ export class AcmStateStore {
         this.randomHistory.set(groupId, merged)
       }
 
-      for (const [groupId, session] of Object.entries(sessionsRaw)) {
-        if (!isSafeKey(groupId) || !session || typeof session !== 'object' || !session.problem) continue
+      const maxAttempts = this.getConfig().judge.maxAttemptsPerSession
+      for (const [groupId, rawSession] of Object.entries(sessionsRaw)) {
+        if (!isSafeKey(groupId)) continue
+        const session = hydrateJudgeSession(rawSession, maxAttempts)
+        if (!session) continue
         const existing = this.judgeSessions.get(groupId)
         if (
           !existing ||
@@ -339,11 +552,12 @@ export class AcmStateStore {
 
   createDefaultGroup(
     groupId: string,
-    meta: { botSid?: string; groupName?: string } = {},
+    meta: { channelId?: string; botSid?: string; groupName?: string } = {},
   ): GroupAcmSettings {
     const cfg = this.getConfig()
     return {
       groupId,
+      ...(meta.channelId && meta.channelId !== groupId ? { channelId: meta.channelId } : {}),
       ...(meta.botSid ? { botSid: meta.botSid } : {}),
       ...(meta.groupName ? { groupName: meta.groupName } : {}),
       contestReminder: {
@@ -377,6 +591,7 @@ export class AcmStateStore {
 
   private hydrateGroup(groupId: string, raw: Partial<GroupAcmSettings>): GroupAcmSettings {
     const base = this.createDefaultGroup(groupId, {
+      channelId: typeof raw.channelId === 'string' && raw.channelId.trim() ? raw.channelId.trim() : undefined,
       botSid: typeof raw.botSid === 'string' ? raw.botSid : undefined,
       groupName: typeof raw.groupName === 'string' ? raw.groupName : undefined,
     })
@@ -491,7 +706,7 @@ export class AcmStateStore {
 
   getOrCreateGroup(
     groupId: string,
-    meta: { botSid?: string; groupName?: string; persist?: boolean } = {},
+    meta: { channelId?: string; botSid?: string; groupName?: string; persist?: boolean } = {},
   ): GroupAcmSettings {
     if (!isSafeKey(groupId)) {
       throw new Error(`非法的群 ID：${groupId}`)
@@ -502,11 +717,18 @@ export class AcmStateStore {
     if (!group) {
       group = this.createDefaultGroup(groupId, meta)
       if (shouldPersist) {
+        if (this.groups.size >= MAX_PERSISTED_GROUPS) {
+          throw new Error(`已达持久化群配置数量上限 (${MAX_PERSISTED_GROUPS})，请先清理无用群配置`)
+        }
         this.groups.set(groupId, group)
         this.dirtyGroups.add(groupId)
         mutated = true
       }
     } else {
+      if (meta.channelId && meta.channelId !== groupId && group.channelId !== meta.channelId) {
+        group.channelId = meta.channelId
+        mutated = true
+      }
       if (meta.botSid && group.botSid !== meta.botSid) {
         group.botSid = meta.botSid
         mutated = true
@@ -557,14 +779,25 @@ export class AcmStateStore {
     patch: GroupConfigPatch,
   ): Promise<{ group: GroupAcmSettings; changes: string[] }> {
     const group = this.getOrCreateGroup(groupId, {
+      channelId: patch.channelId,
       botSid: patch.botSid,
       groupName: patch.groupName,
       persist: false,
     })
     if (!this.groups.has(groupId)) {
+      if (this.groups.size >= MAX_PERSISTED_GROUPS) {
+        throw new Error(`已达持久化群配置数量上限 (${MAX_PERSISTED_GROUPS})，请先清理无用群配置`)
+      }
       this.groups.set(groupId, group)
     }
     const changes: string[] = []
+
+    if (typeof patch.channelId === 'string') {
+      const nextCh = patch.channelId.trim()
+      if (nextCh && nextCh !== groupId && nextCh !== group.channelId) {
+        group.channelId = nextCh
+      }
+    }
 
     if (typeof patch.botSid === 'string') {
       const nextSid = patch.botSid.trim() || undefined
@@ -794,11 +1027,12 @@ export class AcmStateStore {
     this.dirtyGroups.add(groupId)
 
     const list = this.dailyHistory.get(groupId) ?? []
-    const existingIdx = list.findIndex((item) => item.dateKey === record.dateKey)
+    const slimmed = slimDailyRecord(record) ?? record
+    const existingIdx = list.findIndex((item) => item.dateKey === slimmed.dateKey)
     if (existingIdx >= 0) {
       list.splice(existingIdx, 1)
     }
-    list.unshift(record)
+    list.unshift(slimmed)
     const maxLen = this.getConfig().dailyProblem.historyLimit
     if (list.length > maxLen) list.length = maxLen
     this.dailyHistory.set(groupId, list)
@@ -837,7 +1071,8 @@ export class AcmStateStore {
   async recordRandomPick(groupId: string, record: RandomPickRecord): Promise<void> {
     if (!isSafeKey(groupId)) return
     const list = this.randomHistory.get(groupId) ?? []
-    list.unshift(record)
+    const slimmed = slimRandomRecord(record) ?? record
+    list.unshift(slimmed)
     if (list.length > MAX_RANDOM_HISTORY_PER_GROUP) list.length = MAX_RANDOM_HISTORY_PER_GROUP
     this.randomHistory.set(groupId, list)
     if (!EPHEMERAL_GROUP_IDS.has(groupId)) {
@@ -872,7 +1107,8 @@ export class AcmStateStore {
   async addJudgeAttempt(groupId: string, attempt: JudgeAttempt): Promise<void> {
     const session = this.judgeSessions.get(groupId)
     if (!session) return
-    session.attempts.unshift(attempt)
+    const sanitized = sanitizeJudgeAttempt(attempt) ?? attempt
+    session.attempts.unshift(sanitized)
     const maxAttempts = this.getConfig().judge.maxAttemptsPerSession
     if (session.attempts.length > maxAttempts) {
       session.attempts.length = maxAttempts
@@ -948,7 +1184,7 @@ export class AcmStateStore {
     const st = await stat(fullPath)
     await this.pruneBackups(backupsDir)
 
-    return {
+    const info: StateBackupInfo = {
       fileName,
       createdAtMs: snapshot.exportedAtMs,
       sizeBytes: st.size,
@@ -957,23 +1193,39 @@ export class AcmStateStore {
       groupCount: Object.keys(snapshot.groups).length,
       judgeSessionCount: Object.keys(snapshot.judgeSessions).length,
     }
+    this.backupMetaCache.set(fileName, { mtimeMs: st.mtimeMs, sizeBytes: st.size, info })
+    return info
   }
 
-  /** Lists available state snapshots in `<dataDir>/backups/` sorted newest first. */
+  /** Lists available state snapshots in `<dataDir>/backups/` sorted newest first (cached by stat signature). */
   async listBackups(): Promise<StateBackupInfo[]> {
     if (!this.dataDir) return []
     const backupsDir = path.join(this.dataDir, BACKUPS_SUBDIR)
-    if (!existsSync(backupsDir)) return []
 
-    const entries = await readdir(backupsDir, { withFileTypes: true })
+    let entries
+    try {
+      entries = await readdir(backupsDir, { withFileTypes: true })
+    } catch {
+      this.backupMetaCache.clear()
+      return []
+    }
+
+    const activeNames = new Set<string>()
     const infos: StateBackupInfo[] = []
     for (const entry of entries) {
       if (!entry.isFile() || !BACKUP_FILENAME_RE.test(entry.name)) continue
+      activeNames.add(entry.name)
       const fullPath = path.join(backupsDir, entry.name)
       try {
-        const [st, raw] = await Promise.all([stat(fullPath), readFile(fullPath, 'utf8')])
+        const st = await stat(fullPath)
+        const cached = this.backupMetaCache.get(entry.name)
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.sizeBytes === st.size) {
+          infos.push(cached.info)
+          continue
+        }
+        const raw = await readFile(fullPath, 'utf8')
         const parsed = JSON.parse(raw) as Partial<AcmStateSnapshot>
-        infos.push({
+        const info: StateBackupInfo = {
           fileName: entry.name,
           createdAtMs:
             typeof parsed.exportedAtMs === 'number' && Number.isFinite(parsed.exportedAtMs)
@@ -988,11 +1240,19 @@ export class AcmStateStore {
             parsed.judgeSessions && typeof parsed.judgeSessions === 'object'
               ? Object.keys(parsed.judgeSessions).length
               : 0,
-        })
+        }
+        this.backupMetaCache.set(entry.name, { mtimeMs: st.mtimeMs, sizeBytes: st.size, info })
+        infos.push(info)
       } catch {
         // Ignore unreadable backup files
       }
     }
+
+    // Evict removed backup files from metadata cache
+    for (const key of this.backupMetaCache.keys()) {
+      if (!activeNames.has(key)) this.backupMetaCache.delete(key)
+    }
+
     return infos.sort((a, b) => b.createdAtMs - a.createdAtMs)
   }
 
@@ -1080,13 +1340,16 @@ export class AcmStateStore {
     }
 
     let judgeSessionsImported = 0
+    const maxAttempts = this.getConfig().judge.maxAttemptsPerSession
     if (
       payload.judgeSessions &&
       typeof payload.judgeSessions === 'object' &&
       !Array.isArray(payload.judgeSessions)
     ) {
-      for (const [groupId, session] of Object.entries(payload.judgeSessions)) {
-        if (!isSafeKey(groupId) || !session || typeof session !== 'object' || !session.problem) continue
+      for (const [groupId, rawSession] of Object.entries(payload.judgeSessions)) {
+        if (!isSafeKey(groupId)) continue
+        const session = hydrateJudgeSession(rawSession, maxAttempts)
+        if (!session) continue
         this.judgeSessions.set(groupId, session)
         this.dirtySessionGroups.add(groupId)
         judgeSessionsImported++
@@ -1155,10 +1418,15 @@ export class AcmStateStore {
       throw new Error(`非法的备份文件名：${fileName}`)
     }
     const fullPath = path.join(this.dataDir, BACKUPS_SUBDIR, clean)
-    if (!existsSync(fullPath)) {
-      throw new Error(`未找到备份快照：${clean}`)
+    let raw: string
+    try {
+      raw = await readFile(fullPath, 'utf8')
+    } catch (err) {
+      if (err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT') {
+        throw new Error(`未找到备份快照：${clean}`)
+      }
+      throw err
     }
-    const raw = await readFile(fullPath, 'utf8')
     const parsed: unknown = JSON.parse(raw)
     return this.importSnapshot(parsed, options)
   }
@@ -1178,7 +1446,7 @@ export class AcmStateStore {
     }
   }
 
-  /** Flushes all pending dirty files and waits for every queued disk write to finish cleanly. */
+  /** Flushes all pending dirty files and waits for every queued per-file disk write to finish cleanly. */
   async flush(): Promise<void> {
     if (this.dataDir && this.dirtyFiles.size > 0) {
       const pending = [...this.dirtyFiles]
@@ -1193,7 +1461,9 @@ export class AcmStateStore {
       }
       await Promise.all(tasks)
     }
-    await this.saveQueue
+    while (this.fileChains.size > 0 || this.pendingBuilders.size > 0) {
+      await Promise.all([...this.fileChains.values()])
+    }
   }
 
   addLog(level: LogEntry['level'], message: string): void {
@@ -1211,56 +1481,100 @@ export class AcmStateStore {
     this.logs.length = 0
   }
 
-  private enqueueWrite(key: PersistFileKey, fileName: string, payload: unknown): Promise<void> {
+  /**
+   * Trailing-edge coalesced per-file persistence writer:
+   * - Writes start immediately when idle (preserving await durability).
+   * - Concurrent burst mutations to the same file coalesce into a single latest trailing write
+   *   and evaluate `buildPayload()` lazily right before serialization.
+   * - Independent files (e.g. `groups.json` vs `summary-cache.json`) write concurrently.
+   */
+  private enqueueWrite(
+    key: PersistFileKey,
+    fileName: string,
+    buildPayload: () => unknown,
+  ): Promise<void> {
     const gen = (this.writeGen.get(key) ?? 0) + 1
     this.writeGen.set(key, gen)
     this.dirtyFiles.add(key)
     if (!this.dataDir) return Promise.resolve()
-    const targetPath = path.join(this.dataDir, fileName)
-    this.saveQueue = this.saveQueue
-      .then(async () => {
-        await atomicWriteJson(targetPath, payload)
-        if (this.writeGen.get(key) === gen) {
-          this.dirtyFiles.delete(key)
+
+    this.pendingBuilders.set(key, { fileName, build: buildPayload, gen })
+    if (this.activeFileDrains.has(key)) {
+      return this.fileChains.get(key) ?? Promise.resolve()
+    }
+
+    this.activeFileDrains.add(key)
+    let drain!: Promise<void>
+    drain = (async () => {
+      try {
+        while (true) {
+          const next = this.pendingBuilders.get(key)
+          if (!next) break
+          this.pendingBuilders.delete(key)
+          if (!this.dataDir) break
+          const targetPath = path.join(this.dataDir, next.fileName)
+          try {
+            const payload = next.build()
+            await atomicWriteJson(targetPath, payload, {
+              minBackupIntervalMs: BACKUP_COPY_MIN_INTERVAL_MS,
+            })
+            if (this.writeGen.get(key) === next.gen) {
+              this.dirtyFiles.delete(key)
+            }
+            this.lastSavedAtMs = Date.now()
+          } catch (err) {
+            this.logger?.warn(`持久化写入失败 (${next.fileName}): ${formatErrorMessage(err)}`)
+          }
         }
-        this.lastSavedAtMs = Date.now()
-      })
-      .catch((err) => {
-        this.logger?.warn(`持久化写入失败 (${fileName}): ${formatErrorMessage(err)}`)
-      })
-    return this.saveQueue
+      } finally {
+        this.activeFileDrains.delete(key)
+        if (this.fileChains.get(key) === drain) {
+          this.fileChains.delete(key)
+        }
+      }
+    })()
+
+    this.fileChains.set(key, drain)
+    return drain
   }
 
   private persistGroups(): Promise<void> {
-    return this.enqueueWrite('groups', 'groups.json', mapToRecord(this.groups))
+    return this.enqueueWrite('groups', 'groups.json', () => mapToRecord(this.groups))
   }
 
   private persistHistory(): Promise<void> {
-    return this.enqueueWrite('dailyHistory', 'daily-history.json', mapToRecord(this.dailyHistory))
+    return this.enqueueWrite('dailyHistory', 'daily-history.json', () =>
+      mapToRecord(this.dailyHistory),
+    )
   }
 
   private persistRandomHistory(): Promise<void> {
-    const obj: Record<string, RandomPickRecord[]> = {}
-    for (const [key, value] of this.randomHistory.entries()) {
-      if (!EPHEMERAL_GROUP_IDS.has(key)) obj[key] = value
-    }
-    return this.enqueueWrite('randomHistory', 'random-history.json', obj)
+    return this.enqueueWrite('randomHistory', 'random-history.json', () => {
+      const obj = Object.create(null) as Record<string, RandomPickRecord[]>
+      for (const [key, value] of this.randomHistory.entries()) {
+        if (!EPHEMERAL_GROUP_IDS.has(key) && isSafeKey(key)) obj[key] = value
+      }
+      return obj
+    })
   }
 
   private persistSessions(): Promise<void> {
-    return this.enqueueWrite('judgeSessions', 'judge-sessions.json', mapToRecord(this.judgeSessions))
+    return this.enqueueWrite('judgeSessions', 'judge-sessions.json', () =>
+      mapToRecord(this.judgeSessions),
+    )
   }
 
   private persistSummaryCache(): Promise<void> {
-    return this.enqueueWrite('summaryCache', 'summary-cache.json', mapToRecord(this.summaryCache))
+    return this.enqueueWrite('summaryCache', 'summary-cache.json', () =>
+      mapToRecord(this.summaryCache),
+    )
   }
 
   private persistMeta(): Promise<void> {
-    const meta: StateMeta = {
+    return this.enqueueWrite('meta', 'state-meta.json', (): StateMeta => ({
       schemaVersion: STATE_SCHEMA_VERSION,
       pluginVersion: this.pluginVersion,
       updatedAtMs: Date.now(),
-    }
-    return this.enqueueWrite('meta', 'state-meta.json', meta)
+    }))
   }
 }

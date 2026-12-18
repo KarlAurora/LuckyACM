@@ -266,9 +266,12 @@ export function parseXcpcioTargetInput(
     }
   }
 
-  // Relative path such as `icpc/51st/shanghai`
+  // Relative path such as `icpc/51st/shanghai` (reject `..` traversal segments)
   if (/^\/?[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_.-]+)+$/.test(input)) {
     const rel = input.replace(/^\/+|\/+$/g, '')
+    if (rel.split('/').some((seg) => seg === '.' || seg === '..')) {
+      return null
+    }
     return {
       path: rel,
       dataBaseUrl: `${cleanDataBase}/${rel}/`,
@@ -699,11 +702,11 @@ export function computeXcpcioBoardSnapshot(
   }
 }
 
-/** Matches a team standing against a query string (supporting space-separated multi-token AND matching). */
-export function matchTeamStanding(team: XcpcioTeamStanding, keyword: string): boolean {
-  const tokens = normalizeMatchText(keyword).split(' ').filter(Boolean)
-  if (tokens.length === 0) return true
+const teamSearchHaystackCache = new WeakMap<XcpcioTeamStanding, string>()
 
+function getTeamSearchHaystack(team: XcpcioTeamStanding): string {
+  const cached = teamSearchHaystackCache.get(team)
+  if (cached !== undefined) return cached
   const haystack = normalizeMatchText(
     [
       team.name,
@@ -714,6 +717,19 @@ export function matchTeamStanding(team: XcpcioTeamStanding, keyword: string): bo
       ...team.coaches,
     ].join(' '),
   )
+  teamSearchHaystackCache.set(team, haystack)
+  return haystack
+}
 
+/** Matches a team standing against pre-tokenized search terms (AND semantics). */
+export function matchTeamStandingTokens(team: XcpcioTeamStanding, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true
+  const haystack = getTeamSearchHaystack(team)
   return tokens.every((token) => haystack.includes(token))
+}
+
+/** Matches a team standing against a query string (supporting space-separated multi-token AND matching). */
+export function matchTeamStanding(team: XcpcioTeamStanding, keyword: string): boolean {
+  const tokens = normalizeMatchText(keyword).split(' ').filter(Boolean)
+  return matchTeamStandingTokens(team, tokens)
 }

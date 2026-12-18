@@ -11,6 +11,8 @@ import type {
 import { formatErrorMessage } from './utils/text.js'
 
 export const WEBUI_API_PREFIX = '/api/lucky-acm'
+const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024 // 1 MiB
+const IMPORT_MAX_BODY_BYTES = 25 * 1024 * 1024 // 25 MiB
 
 function ok(data: unknown, status = 200): Response {
   return Response.json({ success: true, data }, { status })
@@ -20,13 +22,70 @@ function fail(message: string, status = 400): Response {
   return Response.json({ success: false, message }, { status })
 }
 
+async function readRequestTextWithLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; response: Response }> {
+  const declared = Number(request.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await request.body?.cancel()
+    } catch {
+      // Ignore cancel error
+    }
+    return {
+      ok: false,
+      response: fail(`请求体大小超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`, 413),
+    }
+  }
+
+  if (!request.body || typeof request.body.getReader !== 'function') {
+    const text = await request.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      return {
+        ok: false,
+        response: fail(`请求体大小超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`, 413),
+      }
+    }
+    return { ok: true, text }
+  }
+
+  const reader = request.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  const chunks: string[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return {
+          ok: false,
+          response: fail(`请求体大小超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`, 413),
+        }
+      }
+      chunks.push(decoder.decode(value, { stream: true }))
+    }
+    const tail = decoder.decode()
+    if (tail) chunks.push(tail)
+    return { ok: true, text: chunks.join('') }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 async function readJsonBody<T>(
   request: Request,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
 ): Promise<{ isOk: true; value: T } | { isOk: false; response: Response }> {
   try {
-    const text = await request.text()
-    if (!text.trim()) return { isOk: true, value: {} as T }
-    const parsed: unknown = JSON.parse(text)
+    const read = await readRequestTextWithLimit(request, maxBytes)
+    if (!read.ok) return { isOk: false, response: read.response }
+    if (!read.text.trim()) return { isOk: true, value: {} as T }
+    const parsed: unknown = JSON.parse(read.text)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { isOk: false, response: fail('请求体必须为 JSON 对象', 400) }
     }
@@ -47,12 +106,24 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
   const routes: Record<string, (request: Request, url: URL) => Response | Promise<Response>> = {
     'GET /status': () => ok(service.getStatusSnapshot()),
 
-    'GET /groups': () => {
-      const groups = service.store.listGroups().map((group) => ({
-        ...group,
-        dailyHistory: service.store.getDailyHistory(group.groupId).slice(0, 15),
-        activeJudgeSession: service.store.getJudgeSession(group.groupId) ?? null,
-      }))
+    'GET /groups': (_request, url) => {
+      const includeDetails = url.searchParams.get('includeDetails') === '1'
+      const groups = service.store.listGroups().map((group) => {
+        const history = service.store.getDailyHistory(group.groupId)
+        const session = service.store.getJudgeSession(group.groupId) ?? null
+        if (includeDetails) {
+          return {
+            ...group,
+            dailyHistory: history.slice(0, 15),
+            activeJudgeSession: session,
+          }
+        }
+        return {
+          ...group,
+          dailyHistoryCount: history.length,
+          activeJudgeProblemId: session?.problem.problemId ?? null,
+        }
+      })
       return ok({ groups })
     },
 
@@ -303,7 +374,10 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
     'GET /state/export': () => ok({ snapshot: service.store.exportSnapshot('webui-export') }),
 
     'POST /state/import': async (request) => {
-      const body = await readJsonBody<{ snapshot?: unknown; mode?: 'merge' | 'replace' }>(request)
+      const body = await readJsonBody<{ snapshot?: unknown; mode?: 'merge' | 'replace' }>(
+        request,
+        IMPORT_MAX_BODY_BYTES,
+      )
       if (!body.isOk) return body.response
       const snapshot = body.value.snapshot ?? body.value
       const mode = body.value.mode === 'replace' ? 'replace' : 'merge'

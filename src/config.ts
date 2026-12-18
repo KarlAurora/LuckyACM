@@ -256,7 +256,7 @@ export const Config: Schema<PluginConfig> = Schema.object({
       .description('成员单次提交做法描述的最大字符数'),
     allowCustomUrl: Schema.boolean()
       .default(true)
-      .description('允许通过任意在线 OJ 网页链接选题并抓取题面（含内网 SSRF 防护）'),
+      .description('允许通过任意在线 OJ 网页链接选题并抓取题面（仅群管理员/机器人主人可用，含内网 SSRF 与重定向防护）'),
     allowMemberSelect: Schema.boolean()
       .default(true)
       .description('允许普通群成员自由切换当前讨论题目（关闭后仅管理员可选题）'),
@@ -372,6 +372,14 @@ function normalizeBaseUrl(val: unknown, fallback: string, trailingSlash: boolean
   return trailingSlash ? `${trimmed}/` : trimmed
 }
 
+function sanitizeCommandName(val: unknown): string {
+  const raw = typeof val === 'string' ? val.trim() : ''
+  if (/^[a-zA-Z0-9_\u4e00-\u9fa5-]{1,24}$/.test(raw)) {
+    return raw
+  }
+  return 'acm'
+}
+
 /** Applies safe defaults and bounds to partial raw configuration input. */
 export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
   const contestsRaw: Partial<ContestConfig> = raw.contests ?? {}
@@ -389,8 +397,7 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
   return {
     enabled: raw.enabled ?? true,
     timezone: typeof raw.timezone === 'string' && raw.timezone.trim() ? raw.timezone.trim() : 'Asia/Shanghai',
-    commandName:
-      typeof raw.commandName === 'string' && raw.commandName.trim() ? raw.commandName.trim() : 'acm',
+    commandName: sanitizeCommandName(raw.commandName),
     allowNaturalLanguageConfig: raw.allowNaturalLanguageConfig ?? true,
     requireAdminForConfig: raw.requireAdminForConfig ?? true,
     contests: {

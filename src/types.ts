@@ -259,6 +259,8 @@ export interface GroupDailyProblemConfig {
 
 export interface GroupAcmSettings {
   groupId: string
+  /** Optional target channel ID when guildId !== channelId (e.g., QQ Guild / Discord / KOOK). */
+  channelId?: string
   botSid?: string
   groupName?: string
   contestReminder: GroupContestReminderConfig
@@ -268,6 +270,7 @@ export interface GroupAcmSettings {
 }
 
 export interface GroupConfigPatch {
+  channelId?: string
   botSid?: string
   groupName?: string
   contestReminder?: Partial<Omit<GroupContestReminderConfig, 'alertedContestKeys'>>

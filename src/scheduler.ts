@@ -2,12 +2,29 @@ import type { PluginConfig } from './config.js'
 import type { ContestTrackerService } from './contests/service.js'
 import type { DailyProblemEngine } from './problems/daily.js'
 import type { AcmStateStore } from './state/store.js'
-import type { GroupAcmSettings, PluginLogger } from './types.js'
+import type {
+  ContestFetchResult,
+  ContestPlatform,
+  DailyProblemRecord,
+  GroupAcmSettings,
+  PluginLogger,
+} from './types.js'
+import { runWithConcurrency } from './utils/concurrency.js'
 import { formatErrorMessage } from './utils/text.js'
-import { getZonedDateParts, isWithinDailyScheduleWindow } from './utils/time.js'
+import { getZonedDateParts, isSameZonedDay, isWithinDailyScheduleWindow } from './utils/time.js'
+
+const DAILY_PROBLEM_CONCURRENCY = 3
+const CONTEST_GRACE_MINUTES = 15
+const DAILY_PROBLEM_GRACE_MINUTES = 30
 
 export interface SchedulerDeliverer {
   sendGroupMessage(groupId: string, text: string, preferredBotSid?: string): Promise<boolean>
+  /** Optional singleflight-coordinated daily problem generator shared with interactive commands. */
+  getOrGenerateDailyRecord?(
+    group: GroupAcmSettings,
+    dateKey: string,
+    nowMs: number,
+  ): Promise<{ record: DailyProblemRecord; isNewlyGenerated: boolean }>
 }
 
 export interface SchedulerTickSummary {
@@ -19,10 +36,11 @@ export interface SchedulerTickSummary {
 }
 
 /**
- * Minute-level scheduler driving:
- * 1) Daily online contest reminders per group
- * 2) Pre-contest countdown alerts
- * 3) Daily problem pushes (OJ random search or AI generation) per group
+ * Minute-level two-phase scheduler driving:
+ * Phase 1 (Fast): Shared contest fetch + per-group daily contest reminders & pre-contest countdown alerts
+ * Phase 2 (Bounded Concurrency): Daily problem pushes (OJ random search or AI generation) per group
+ * Decoupling Phase 1 and Phase 2 prevents slow AI calls from delaying time-critical pre-contest alerts
+ * or causing downstream groups to miss their daily trigger window.
  */
 export class AcmScheduler {
   private isRunningTick = false
@@ -58,9 +76,63 @@ export class AcmScheduler {
       const zoned = getZonedDateParts(nowMs, cfg.timezone)
       const nowSec = Math.floor(nowMs / 1000)
 
+      // Phase 1: Collect the union of contest platforms needed in this tick and fetch ONCE
+      const neededPlatforms = new Set<ContestPlatform>()
+      const contestCandidateGroups: GroupAcmSettings[] = []
+      const dailyProblemDueGroups: GroupAcmSettings[] = []
+
       for (const group of groups) {
-        await this.processContestReminder(group, zoned.dateKey, zoned.hm, nowMs, nowSec, summary)
-        await this.processDailyProblem(group, zoned.dateKey, zoned.hm, nowMs, summary)
+        const cr = group.contestReminder
+        const needsDailyContest =
+          cr.enabled &&
+          cr.lastDailyDate !== zoned.dateKey &&
+          isWithinDailyScheduleWindow(zoned.hm, cr.pushTime, CONTEST_GRACE_MINUTES)
+        const needsPreAlert = cr.enabled && cr.preAlertMinutes > 0
+        if (needsDailyContest || needsPreAlert) {
+          contestCandidateGroups.push(group)
+          for (const p of cr.platforms) neededPlatforms.add(p)
+        }
+
+        const dp = group.dailyProblem
+        if (
+          dp.enabled &&
+          dp.lastPushedDate !== zoned.dateKey &&
+          isWithinDailyScheduleWindow(zoned.hm, dp.pushTime, DAILY_PROBLEM_GRACE_MINUTES)
+        ) {
+          dailyProblemDueGroups.push(group)
+        }
+      }
+
+      if (contestCandidateGroups.length > 0 && neededPlatforms.size > 0) {
+        let sharedContestFetch: ContestFetchResult | null = null
+        try {
+          sharedContestFetch = await this.contests.fetchContests([...neededPlatforms], { nowMs })
+        } catch (err) {
+          const msg = `批量拉取比赛日程失败：${formatErrorMessage(err)}`
+          summary.errors.push(msg)
+          this.logger?.warn(msg)
+        }
+
+        if (sharedContestFetch) {
+          for (const group of contestCandidateGroups) {
+            await this.processContestReminder(
+              group,
+              zoned.dateKey,
+              zoned.hm,
+              nowMs,
+              nowSec,
+              sharedContestFetch,
+              summary,
+            )
+          }
+        }
+      }
+
+      // Phase 2: Process slower daily-problem pushes with bounded concurrency
+      if (dailyProblemDueGroups.length > 0) {
+        await runWithConcurrency(dailyProblemDueGroups, DAILY_PROBLEM_CONCURRENCY, async (group) => {
+          await this.processDailyProblem(group, zoned.dateKey, nowMs, summary)
+        })
       }
     } finally {
       this.isRunningTick = false
@@ -75,19 +147,28 @@ export class AcmScheduler {
     currentHm: string,
     nowMs: number,
     nowSec: number,
+    sharedFetch: ContestFetchResult,
     summary: SchedulerTickSummary,
   ): Promise<void> {
     const cr = group.contestReminder
     if (!cr.enabled) return
     const cfg = this.getConfig()
+    const allowedPlatforms = new Set<ContestPlatform>(cr.platforms)
+    const groupContests = sharedFetch.contests.filter((c) => allowedPlatforms.has(c.platform))
+    const groupWarnings = sharedFetch.warnings.filter((w) => allowedPlatforms.has(w.platform))
 
     // 1. Daily morning/configured schedule push
-    if (cr.lastDailyDate !== dateKey && isWithinDailyScheduleWindow(currentHm, cr.pushTime, 10)) {
+    if (
+      cr.lastDailyDate !== dateKey &&
+      isWithinDailyScheduleWindow(currentHm, cr.pushTime, CONTEST_GRACE_MINUTES)
+    ) {
       try {
-        const result = await this.contests.getTodayContests(cr.platforms, { nowMs })
-        if (result.contests.length > 0 || cr.notifyWhenEmpty) {
-          const message = this.contests.formatContestMessage(result.contests, {
-            warnings: result.warnings,
+        const todayContests = groupContests.filter(
+          (c) => c.phase === 'running' || isSameZonedDay(c.startTimeSec, nowMs, cfg.timezone),
+        )
+        if (todayContests.length > 0 || cr.notifyWhenEmpty) {
+          const message = this.contests.formatContestMessage(todayContests, {
+            warnings: groupWarnings,
             timeZone: cfg.timezone,
             nowMs,
           })
@@ -96,11 +177,11 @@ export class AcmScheduler {
             await this.store.markContestDailySent(group.groupId, dateKey)
             summary.dailyContestsSent += 1
             this.logger?.info(
-              `已向群 ${group.groupId} 推送每日比赛提醒（共 ${result.contests.length} 场）`,
+              `已向群 ${group.groupId} 推送每日比赛提醒（共 ${todayContests.length} 场）`,
             )
           }
         } else {
-          // Quiet day: mark sent so we don't re-fetch every minute
+          // Quiet day: mark sent so we don't re-check every minute
           await this.store.markContestDailySent(group.groupId, dateKey)
         }
       } catch (err) {
@@ -113,9 +194,8 @@ export class AcmScheduler {
     // 2. Pre-contest alert (N minutes before start)
     if (cr.preAlertMinutes > 0) {
       try {
-        const fetched = await this.contests.fetchContests(cr.platforms, { nowMs })
         const windowSec = cr.preAlertMinutes * 60
-        for (const contest of fetched.contests) {
+        for (const contest of groupContests) {
           const remainingSec = contest.startTimeSec - nowSec
           if (remainingSec <= 0 || remainingSec > windowSec) continue
           const contestKey = `${contest.id}@${contest.startTimeSec}`
@@ -141,30 +221,38 @@ export class AcmScheduler {
   private async processDailyProblem(
     group: GroupAcmSettings,
     dateKey: string,
-    currentHm: string,
     nowMs: number,
     summary: SchedulerTickSummary,
   ): Promise<void> {
     const dp = group.dailyProblem
     if (!dp.enabled) return
     if (dp.lastPushedDate === dateKey) return
-    if (!isWithinDailyScheduleWindow(currentHm, dp.pushTime, 10)) return
 
     const cfg = this.getConfig()
     try {
-      // Reuse today's already-pinned daily problem if someone queried it earlier today
-      let record = this.store.getDailyProblemByDate(group.groupId, dateKey)
+      let record: DailyProblemRecord
       let isNewlyGenerated = false
-      if (!record) {
-        const history = this.store.getDailyHistory(group.groupId)
-        record = await this.dailyEngine.generateForGroup(dp, history, {
-          useAiSummary: cfg.dailyProblem.useAiProblemSummary,
-          maxStatementChars: cfg.judge.maxStatementChars,
-          timeZone: cfg.timezone,
-          nowMs,
-        })
-        isNewlyGenerated = true
+
+      if (this.deliverer.getOrGenerateDailyRecord) {
+        const res = await this.deliverer.getOrGenerateDailyRecord(group, dateKey, nowMs)
+        record = res.record
+        isNewlyGenerated = res.isNewlyGenerated
+      } else {
+        const existing = this.store.getDailyProblemByDate(group.groupId, dateKey)
+        if (existing) {
+          record = existing
+        } else {
+          const history = this.store.getDailyHistory(group.groupId)
+          record = await this.dailyEngine.generateForGroup(dp, history, {
+            useAiSummary: cfg.dailyProblem.useAiProblemSummary,
+            maxStatementChars: cfg.judge.maxStatementChars,
+            timeZone: cfg.timezone,
+            nowMs,
+          })
+          isNewlyGenerated = true
+        }
       }
+
       const message = this.dailyEngine.formatDailyProblemMessage(record, dp)
       const sent = await this.deliverer.sendGroupMessage(group.groupId, message, group.botSid)
       if (sent) {

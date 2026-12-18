@@ -23,6 +23,8 @@ export { parseNaturalLanguageConfig, isLikelyNaturalLanguageConfigIntent } from 
 export { generateDailyProblemWithAi, recommendProblemByNaturalLanguage } from './ai/problem-generator.js'
 export { ProblemSummarizer, buildStructuredFallbackSummary } from './ai/problem-summarizer.js'
 export { judgeSolutionApproach, generateProgressiveHint } from './ai/solution-judge.js'
+export { hasCustomDomainPermission, hasGroupAdminPermission } from './commands.js'
+export { CommandRateLimiter, LruCache, SingleflightMap } from './utils/concurrency.js'
 export { AcmScheduler } from './scheduler.js'
 export { AcmStateStore, STATE_SCHEMA_VERSION } from './state/store.js'
 export { createWebUIApiHandler, WEBUI_API_PREFIX } from './webui-api.js'
@@ -94,27 +96,39 @@ export function apply(
 
   // Register commands & optional @Bot NL config listener
   let commandHandle = registerAcmCommands(ctx, service)
+  let isEffectDisposed = false
+  let updateChain: Promise<void> = Promise.resolve()
 
   ctx.effect(() => async () => {
+    isEffectDisposed = true
+    await updateChain.catch(() => {})
     commandHandle.dispose()
     await service.dispose()
   })
 
   ctx.on('internal/update', (nextConfig: Partial<PluginConfig>) => {
-    const prevCommandName = service.config.commandName
-    const prevAdminReq = service.config.requireAdminForConfig
-    const prevMemberSelect = service.config.judge.allowMemberSelect
+    updateChain = updateChain
+      .then(async () => {
+        if (isEffectDisposed) return
+        const prevCommandName = service.config.commandName
+        const prevAdminReq = service.config.requireAdminForConfig
+        const prevMemberSelect = service.config.judge.allowMemberSelect
 
-    void service.updateConfig(nextConfig).then(() => {
-      if (
-        service.config.commandName !== prevCommandName ||
-        service.config.requireAdminForConfig !== prevAdminReq ||
-        service.config.judge.allowMemberSelect !== prevMemberSelect
-      ) {
-        commandHandle.dispose()
-        commandHandle = registerAcmCommands(ctx, service)
-      }
-    })
+        await service.updateConfig(nextConfig)
+        if (isEffectDisposed) return
+
+        if (
+          service.config.commandName !== prevCommandName ||
+          service.config.requireAdminForConfig !== prevAdminReq ||
+          service.config.judge.allowMemberSelect !== prevMemberSelect
+        ) {
+          commandHandle.dispose()
+          commandHandle = registerAcmCommands(ctx, service)
+        }
+      })
+      .catch((err) => {
+        service.logger.warn(`热更新配置失败：${formatErrorMessage(err)}`)
+      })
   })
 
   void service.initialize(storageDirPromise)

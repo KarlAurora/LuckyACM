@@ -49,9 +49,15 @@ export async function fetchCodeforcesContests(
   const urls = [`${CF_CONTEST_LIST_URL}?gym=false`]
   if (options.includeGym) urls.push(`${CF_CONTEST_LIST_URL}?gym=true`)
 
+  const responses = await Promise.all(
+    urls.map(async (url) => ({
+      url,
+      data: await http.getJson<CfContestApiResponse>(url),
+    })),
+  )
+
   const items: ContestItem[] = []
-  for (const url of urls) {
-    const data = await http.getJson<CfContestApiResponse>(url)
+  for (const { url, data } of responses) {
     if (data.status !== 'OK' || !Array.isArray(data.result)) {
       throw new Error('Codeforces API 返回状态异常')
     }

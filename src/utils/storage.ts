@@ -1,15 +1,28 @@
 import crypto from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { access, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 let tmpSeq = 0
 const TRANSIENT_FS_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const lastBackupAtByPath = new Map<string, number>()
 
 function isTransientFsError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false
   const code = (err as { code?: unknown }).code
   return typeof code === 'string' && TRANSIENT_FS_ERROR_CODES.has(code)
+}
+
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT')
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function delay(ms: number): Promise<void> {
@@ -33,28 +46,36 @@ async function renameWithRetry(fromPath: string, toPath: string, maxAttempts = 5
   throw lastErr
 }
 
-async function tryParseJsonFile<T>(filePath: string): Promise<{ ok: true; value: T } | { ok: false }> {
-  if (!existsSync(filePath)) return { ok: false }
+async function tryParseJsonFile<T>(
+  filePath: string,
+): Promise<{ status: 'ok'; value: T } | { status: 'missing' } | { status: 'corrupt' }> {
+  let raw: string
   try {
-    const raw = await readFile(filePath, 'utf8')
-    if (!raw.trim()) return { ok: false }
-    return { ok: true, value: JSON.parse(raw) as T }
+    raw = await readFile(filePath, 'utf8')
+  } catch (err) {
+    if (isEnoent(err)) return { status: 'missing' }
+    return { status: 'corrupt' }
+  }
+  if (!raw.trim()) return { status: 'corrupt' }
+  try {
+    return { status: 'ok', value: JSON.parse(raw) as T }
   } catch {
-    return { ok: false }
+    return { status: 'corrupt' }
   }
 }
 
 /**
- * Safely reads and parses a JSON file, automatically falling back to the rolling `.bak` copy
- * when the primary file is missing or corrupted, and preserving corrupt files for diagnostics.
+ * Safely reads and parses a JSON file asynchronously, automatically falling back to the
+ * rolling `.bak` copy when the primary file is missing or corrupted, and preserving corrupt
+ * files for diagnostics.
  */
 export async function readJsonFileSafely<T>(filePath: string, fallback: T): Promise<T> {
   const backupPath = `${filePath}.bak`
 
-  if (existsSync(filePath)) {
-    const parsed = await tryParseJsonFile<T>(filePath)
-    if (parsed.ok) return parsed.value
+  const primary = await tryParseJsonFile<T>(filePath)
+  if (primary.status === 'ok') return primary.value
 
+  if (primary.status === 'corrupt') {
     // Preserve corrupt primary file before attempting backup recovery
     try {
       const corruptBackup = `${filePath}.corrupt-${Date.now()}.bak`
@@ -65,7 +86,7 @@ export async function readJsonFileSafely<T>(filePath: string, fallback: T): Prom
   }
 
   const fromBackup = await tryParseJsonFile<T>(backupPath)
-  if (fromBackup.ok) return fromBackup.value
+  if (fromBackup.status === 'ok') return fromBackup.value
 
   return fallback
 }
@@ -73,6 +94,13 @@ export async function readJsonFileSafely<T>(filePath: string, fallback: T): Prom
 export interface AtomicWriteOptions {
   /** Whether to keep a rolling `.bak` sibling of the previous file before replacing (default: true). */
   keepBackup?: boolean
+  /**
+   * Optional minimum interval (ms) between `.bak` refreshes when `.bak` already exists.
+   * When omitted, `.bak` is refreshed on every overwrite.
+   */
+  minBackupIntervalMs?: number
+  /** Whether to format JSON compactly instead of 2-space pretty-printed (default: false). */
+  compact?: boolean
 }
 
 /**
@@ -88,12 +116,27 @@ export async function atomicWriteJson(
   await mkdir(dir, { recursive: true })
   const suffix = `${process.pid}.${Date.now()}.${++tmpSeq}.${crypto.randomBytes(3).toString('hex')}`
   const tmpPath = `${filePath}.${suffix}.tmp`
-  const content = `${JSON.stringify(data, null, 2)}\n`
+  const content = options.compact ? `${JSON.stringify(data)}\n` : `${JSON.stringify(data, null, 2)}\n`
 
   try {
     await writeFile(tmpPath, content, 'utf8')
-    if (options.keepBackup !== false && existsSync(filePath)) {
-      await copyFile(filePath, `${filePath}.bak`).catch(() => {})
+    if (options.keepBackup !== false && (await fileExists(filePath))) {
+      const backupPath = `${filePath}.bak`
+      const nowMs = Date.now()
+      const minInterval = options.minBackupIntervalMs ?? 0
+      const lastBakAt = lastBackupAtByPath.get(filePath) ?? 0
+      const shouldCopy =
+        minInterval <= 0 ||
+        nowMs - lastBakAt >= minInterval ||
+        !(await fileExists(backupPath))
+
+      if (shouldCopy) {
+        await copyFile(filePath, backupPath)
+          .then(() => {
+            lastBackupAtByPath.set(filePath, nowMs)
+          })
+          .catch(() => {})
+      }
     }
     await renameWithRetry(tmpPath, filePath)
   } catch (err) {

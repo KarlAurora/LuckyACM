@@ -22,20 +22,16 @@ const WEEKDAY_ZH: Record<string, string> = {
   Sat: '周六',
 }
 
-/** Validates an IANA timezone string, falling back to `Asia/Shanghai` if invalid. */
-export function resolveSafeTimeZone(timeZone: string): string {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date())
-    return timeZone
-  } catch {
-    return 'Asia/Shanghai'
-  }
-}
+const MAX_FORMATTER_CACHE = 64
+const formatterCache = new Map<string, Intl.DateTimeFormat>()
+const validatedTzCache = new Map<string, string>()
 
-/** Breaks a timestamp (ms) into calendar & clock components in the target IANA timezone. */
-export function getZonedDateParts(timestampMs: number, timeZone = 'Asia/Shanghai'): ZonedDateParts {
+function getCachedFormatter(timeZone: string): Intl.DateTimeFormat {
   const tz = resolveSafeTimeZone(timeZone)
-  const formatter = new Intl.DateTimeFormat('en-US', {
+  const cached = formatterCache.get(tz)
+  if (cached) return cached
+
+  const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
     year: 'numeric',
     month: '2-digit',
@@ -46,7 +42,38 @@ export function getZonedDateParts(timestampMs: number, timeZone = 'Asia/Shanghai
     weekday: 'short',
     hourCycle: 'h23',
   })
+  if (formatterCache.size >= MAX_FORMATTER_CACHE) {
+    const oldest = formatterCache.keys().next().value
+    if (oldest !== undefined) formatterCache.delete(oldest)
+  }
+  formatterCache.set(tz, fmt)
+  return fmt
+}
 
+/** Validates an IANA timezone string, falling back to `Asia/Shanghai` if invalid (memoized). */
+export function resolveSafeTimeZone(timeZone: string): string {
+  const key = String(timeZone || '').trim() || 'Asia/Shanghai'
+  const cached = validatedTzCache.get(key)
+  if (cached) return cached
+
+  let resolved = 'Asia/Shanghai'
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: key })
+    resolved = key
+  } catch {
+    resolved = 'Asia/Shanghai'
+  }
+  if (validatedTzCache.size >= MAX_FORMATTER_CACHE) {
+    const oldest = validatedTzCache.keys().next().value
+    if (oldest !== undefined) validatedTzCache.delete(oldest)
+  }
+  validatedTzCache.set(key, resolved)
+  return resolved
+}
+
+/** Breaks a timestamp (ms) into calendar & clock components in the target IANA timezone. */
+export function getZonedDateParts(timestampMs: number, timeZone = 'Asia/Shanghai'): ZonedDateParts {
+  const formatter = getCachedFormatter(timeZone)
   const parts = formatter.formatToParts(new Date(timestampMs))
   const map = new Map<string, string>()
   for (const part of parts) {

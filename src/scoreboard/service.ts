@@ -8,13 +8,18 @@ import type {
   XcpcioContestSummary,
   XcpcioTeamStanding,
 } from '../types.js'
-import { assertSafePublicUrl, type AcmHttpClient } from '../utils/http.js'
+import { LruCache, SingleflightMap } from '../utils/concurrency.js'
+import {
+  assertSafePublicUrl,
+  SCOREBOARD_MAX_HTTP_BYTES,
+  type AcmHttpClient,
+} from '../utils/http.js'
 import { formatErrorMessage, normalizeMatchText } from '../utils/text.js'
 import { formatShortDateTime } from '../utils/time.js'
 import {
   computeXcpcioBoardSnapshot,
   flattenContestListTree,
-  matchTeamStanding,
+  matchTeamStandingTokens,
   parseXcpcioTargetInput,
   type XcpcioContestTree,
   type XcpcioRawConfig,
@@ -27,14 +32,19 @@ const MEDAL_BADGE: Record<MedalKind, string> = {
   bronze: '🥉铜',
 }
 
+const MAX_SNAPSHOT_CACHE_ENTRIES = 16
+
 interface ContestListCache {
   contests: XcpcioContestSummary[]
   fetchedAtMs: number
 }
 
-interface SnapshotCacheEntry {
-  snapshot: XcpcioBoardSnapshot
-  fetchedAtMs: number
+function getOriginSafe(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl).origin.toLowerCase()
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -43,7 +53,8 @@ interface SnapshotCacheEntry {
  */
 export class ScoreboardService {
   private contestListCache: ContestListCache | null = null
-  private readonly snapshotCache = new Map<string, SnapshotCacheEntry>()
+  private readonly snapshotCache = new LruCache<string, XcpcioBoardSnapshot>(MAX_SNAPSHOT_CACHE_ENTRIES)
+  private readonly inflight = new SingleflightMap()
 
   constructor(
     private readonly http: AcmHttpClient,
@@ -73,14 +84,22 @@ export class ScoreboardService {
       contests = this.contestListCache.contests
     } else {
       const indexUrl = `${cfg.scoreboard.xcpcioDataBaseUrl.replace(/\/+$/, '')}/index/contest_list.json`
-      const tree = await this.http.getJson<XcpcioContestTree>(indexUrl)
-      contests = flattenContestListTree(
-        tree,
-        cfg.scoreboard.xcpcioDataBaseUrl,
-        cfg.scoreboard.xcpcioBoardWebUrl,
-        nowMs,
-      )
-      this.contestListCache = { contests, fetchedAtMs: nowMs }
+      contests = await this.inflight.run(`contest-list:${indexUrl}`, async () => {
+        if (!options.forceRefresh && this.contestListCache && nowMs - this.contestListCache.fetchedAtMs < ttlMs) {
+          return this.contestListCache.contests
+        }
+        const tree = await this.http.getJson<XcpcioContestTree>(indexUrl, {
+          maxBytes: SCOREBOARD_MAX_HTTP_BYTES,
+        })
+        const flattened = flattenContestListTree(
+          tree,
+          cfg.scoreboard.xcpcioDataBaseUrl,
+          cfg.scoreboard.xcpcioBoardWebUrl,
+          nowMs,
+        )
+        this.contestListCache = { contests: flattened, fetchedAtMs: nowMs }
+        return flattened
+      })
     }
 
     let filtered = contests
@@ -210,44 +229,83 @@ export class ScoreboardService {
 
     if (!options.forceRefresh && cached) {
       const ttlMs =
-        cached.snapshot.contest.status === 'running'
+        cached.value.contest.status === 'running'
           ? cfg.scoreboard.liveBoardCacheTtlSec * 1000
           : cfg.scoreboard.finishedBoardCacheTtlSec * 1000
-      if (nowMs - cached.fetchedAtMs < ttlMs) {
-        return cached.snapshot
+      if (nowMs - cached.storedAtMs < ttlMs) {
+        return cached.value
       }
     }
 
-    const base = contest.dataBaseUrl.replace(/\/+$/, '')
-    const [rawConfig, rawTeams, rawRuns] = await Promise.all([
-      this.http.getJson<XcpcioRawConfig>(`${base}/config.json`),
-      this.http.getJson<unknown>(`${base}/team.json`),
-      this.http.getJson<XcpcioRawRun[]>(`${base}/run.json`),
-    ])
-
-    let rawOrgs: unknown = undefined
-    const orgRelUrl =
-      rawConfig.organizations &&
-      !Array.isArray(rawConfig.organizations) &&
-      typeof rawConfig.organizations.url === 'string'
-        ? rawConfig.organizations.url
-        : undefined
-    const needsOrgs = Boolean(orgRelUrl || rawConfig.options?.enable_organization)
-
-    if (needsOrgs) {
-      const orgUrl = orgRelUrl && /^https?:\/\//i.test(orgRelUrl)
-        ? orgRelUrl
-        : `${base}/${(orgRelUrl || 'organizations.json').replace(/^\/+/, '')}`
-      try {
-        rawOrgs = await this.http.getJson<unknown>(orgUrl)
-      } catch (err) {
-        this.logger?.debug(`可选 organizations.json 未加载 (${orgUrl}): ${formatErrorMessage(err)}`)
+    const flightKey = options.forceRefresh ? `board-fresh:${cacheKey}` : `board:${cacheKey}`
+    return this.inflight.run(flightKey, async () => {
+      if (!options.forceRefresh) {
+        const rechecked = this.snapshotCache.get(cacheKey)
+        if (rechecked) {
+          const ttlMs =
+            rechecked.value.contest.status === 'running'
+              ? cfg.scoreboard.liveBoardCacheTtlSec * 1000
+              : cfg.scoreboard.finishedBoardCacheTtlSec * 1000
+          if (nowMs - rechecked.storedAtMs < ttlMs) {
+            return rechecked.value
+          }
+        }
       }
-    }
 
-    const snapshot = computeXcpcioBoardSnapshot(contest, rawConfig, rawTeams, rawRuns, rawOrgs, nowMs)
-    this.snapshotCache.set(cacheKey, { snapshot, fetchedAtMs: nowMs })
-    return snapshot
+      const base = contest.dataBaseUrl.replace(/\/+$/, '')
+      const trustedOrigin = getOriginSafe(cfg.scoreboard.xcpcioDataBaseUrl)
+      const targetOrigin = getOriginSafe(base)
+      const isCustomHost = !trustedOrigin || !targetOrigin || targetOrigin !== trustedOrigin
+
+      const fetchBoardJson = <T>(url: string, mustUsePublicGuard: boolean): Promise<T> =>
+        mustUsePublicGuard
+          ? this.http.getPublicJson<T>(url, { maxBytes: SCOREBOARD_MAX_HTTP_BYTES })
+          : this.http.getJson<T>(url, { maxBytes: SCOREBOARD_MAX_HTTP_BYTES })
+
+      const [rawConfig, rawTeams, rawRuns] = await Promise.all([
+        fetchBoardJson<XcpcioRawConfig>(`${base}/config.json`, isCustomHost),
+        fetchBoardJson<unknown>(`${base}/team.json`, isCustomHost),
+        fetchBoardJson<XcpcioRawRun[]>(`${base}/run.json`, isCustomHost),
+      ])
+
+      let rawOrgs: unknown = undefined
+      const orgRelUrl =
+        rawConfig.organizations &&
+        !Array.isArray(rawConfig.organizations) &&
+        typeof rawConfig.organizations.url === 'string'
+          ? rawConfig.organizations.url.trim()
+          : undefined
+      const needsOrgs = Boolean(orgRelUrl || rawConfig.options?.enable_organization)
+
+      if (needsOrgs) {
+        let orgUrl: string | null = null
+        let orgNeedsPublicGuard = isCustomHost
+        if (orgRelUrl && /^https?:\/\//i.test(orgRelUrl)) {
+          orgUrl = orgRelUrl
+          // Always guard absolute secondary URLs against SSRF / redirect to private hosts
+          orgNeedsPublicGuard = true
+        } else {
+          const cleanRel = (orgRelUrl || 'organizations.json').replace(/^\/+/, '')
+          if (!cleanRel.split('/').some((seg) => seg === '..')) {
+            orgUrl = `${base}/${cleanRel}`
+          } else {
+            this.logger?.warn(`已拦截含路径穿越的 organizations.url：${orgRelUrl}`)
+          }
+        }
+
+        if (orgUrl) {
+          try {
+            rawOrgs = await fetchBoardJson<unknown>(orgUrl, orgNeedsPublicGuard)
+          } catch (err) {
+            this.logger?.debug(`可选 organizations.json 未加载 (${orgUrl}): ${formatErrorMessage(err)}`)
+          }
+        }
+      }
+
+      const snapshot = computeXcpcioBoardSnapshot(contest, rawConfig, rawTeams, rawRuns, rawOrgs, nowMs)
+      this.snapshotCache.set(cacheKey, snapshot, nowMs)
+      return snapshot
+    })
   }
 
   /**
@@ -279,24 +337,32 @@ export class ScoreboardService {
       return []
     }
 
-    const results: ScoreboardQueryResult[] = []
-    for (const target of targets.slice(0, 4)) {
-      const snapshot = await this.fetchBoardSnapshot(target, {
-        forceRefresh: options.forceRefresh,
-        nowMs,
-      })
+    const keywordTokens = keyword ? normalizeMatchText(keyword).split(' ').filter(Boolean) : []
+    const snapshots = await Promise.all(
+      targets.slice(0, 4).map((target) =>
+        this.fetchBoardSnapshot(target, {
+          forceRefresh: options.forceRefresh,
+          nowMs,
+        }),
+      ),
+    )
+
+    const results: ScoreboardQueryResult[] = snapshots.map((snapshot) => {
       let pool = snapshot.standings
       if (options.officialOnly) {
         pool = pool.filter((t) => t.isOfficial)
       }
-      const matched = keyword ? pool.filter((t) => matchTeamStanding(t, keyword)) : pool
-      results.push({
+      const matched =
+        keywordTokens.length > 0
+          ? pool.filter((t) => matchTeamStandingTokens(t, keywordTokens))
+          : pool
+      return {
         snapshot,
         matchedTeams: matched.slice(0, limit),
         totalMatched: matched.length,
         keyword,
-      })
-    }
+      }
+    })
 
     // If multiple live contests were searched with a keyword, keep those that matched first
     if (keyword && results.length > 1) {

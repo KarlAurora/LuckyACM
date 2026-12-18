@@ -134,8 +134,39 @@ function runNpm(args, cwd, capture = false) {
   return res
 }
 
+const SHELL_UNSAFE_RE = /[`$;|&<>!\r\n"]/
+
+function assertSafeRemotePath(label, value) {
+  if (typeof value !== 'string' || !value.trim() || SHELL_UNSAFE_RE.test(value)) {
+    throw new Error(`Unsafe characters in remote ${label}: ${JSON.stringify(value)}`)
+  }
+}
+
+function assertSafeSshHost(host) {
+  if (
+    typeof host !== 'string' ||
+    !host.trim() ||
+    host.startsWith('-') ||
+    !/^[A-Za-z0-9._@:\[\]-]+$/.test(host)
+  ) {
+    throw new Error(`Unsafe or invalid SSH host target: ${JSON.stringify(host)}`)
+  }
+}
+
+function assertSafeSshPort(port) {
+  const num = Number(port)
+  if (!Number.isInteger(num) || num < 1 || num > 65535) {
+    throw new Error(`Invalid SSH port: ${JSON.stringify(port)}`)
+  }
+  return String(num)
+}
+
 function resolveRemoteNodeCommand(llbotRoot, explicitNode) {
-  if (explicitNode) return `"${explicitNode}" --input-type=module -`
+  assertSafeRemotePath('llbotRoot', llbotRoot)
+  if (explicitNode) {
+    assertSafeRemotePath('nodeExe', explicitNode)
+    return `"${explicitNode}" --input-type=module -`
+  }
   // Windows LLBot desktop ships bundled `<llbotRoot>\node.exe`; Linux/macOS usually have `node` in PATH
   if (/^[A-Za-z]:[\\/]/.test(llbotRoot) || llbotRoot.includes('\\')) {
     const winNode = llbotRoot.replace(/[\\/]+$/, '') + '\\node.exe'
@@ -255,9 +286,12 @@ function emit(obj) {
 })();
 `
 
+  assertSafeSshHost(host)
   const sshArgs = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
-  if (port) sshArgs.push('-p', String(port))
-  sshArgs.push(host, resolveRemoteNodeCommand(llbotRoot, nodeExe))
+  if (port !== undefined && port !== null && String(port).trim() !== '') {
+    sshArgs.push('-p', assertSafeSshPort(port))
+  }
+  sshArgs.push('--', host, resolveRemoteNodeCommand(llbotRoot, nodeExe))
 
   const res = spawnSync('ssh', sshArgs, {
     input: remoteScript,

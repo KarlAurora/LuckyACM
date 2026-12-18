@@ -27,6 +27,9 @@ import { gunzipSync } from 'node:zlib'
 
 const MAX_STATE_BACKUPS = 20
 const MAX_ROLLBACK_DIRS = 5
+const MAX_TAR_DECOMPRESSED_BYTES = 64 * 1024 * 1024 // 64 MiB
+const MAX_TAR_FILES = 2000
+const SENSITIVE_KEY_RE = /(?:api[_-]?key|secret|token|password|passwd|credential|authorization)/i
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 const STATE_FILES = [
   'groups.json',
@@ -137,12 +140,27 @@ function pruneEmptyDirs(dir, keepRoot = true) {
   }
 }
 
+function redactSensitiveConfig(value) {
+  if (Array.isArray(value)) return value.map(redactSensitiveConfig)
+  if (!value || typeof value !== 'object') return value
+  const out = {}
+  for (const [k, v] of Object.entries(value)) {
+    if (SENSITIVE_KEY_RE.test(k) && typeof v === 'string' && v.trim()) {
+      out[k] = '[REDACTED]'
+    } else {
+      out[k] = redactSensitiveConfig(v)
+    }
+  }
+  return out
+}
+
 /**
- * Pure Node `.tgz` extractor (USTAR + GNU long name + PAX path) with path-traversal protection.
+ * Pure Node `.tgz` extractor (USTAR + GNU long name + PAX path) with path-traversal,
+ * symlink, zip-bomb, and malformed-size loop protection.
  * Works identically on Windows and POSIX without relying on external `tar` behavior.
  */
 export function extractTarGz(tgzPath, destDir) {
-  const tar = gunzipSync(readFileSync(tgzPath))
+  const tar = gunzipSync(readFileSync(tgzPath), { maxOutputLength: MAX_TAR_DECOMPRESSED_BYTES })
   const absDest = path.resolve(destDir)
   mkdirSync(absDest, { recursive: true })
 
@@ -156,13 +174,25 @@ export function extractTarGz(tgzPath, destDir) {
 
     const nameRaw = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
     const sizeOctal = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim()
+    if (sizeOctal && !/^[0-7]+$/.test(sizeOctal)) {
+      throw new Error(`Invalid tar entry size header: ${JSON.stringify(sizeOctal)}`)
+    }
     const typeFlag = String.fromCharCode(header[156] || 48)
     const prefixRaw = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '')
     const size = sizeOctal ? parseInt(sizeOctal, 8) : 0
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error(`Invalid negative or non-integer tar entry size: ${size}`)
+    }
 
     const dataStart = offset + 512
     const dataEnd = dataStart + size
+    if (dataEnd > tar.length) {
+      throw new Error(`Truncated tar archive entry: ${nameRaw || '(unnamed)'}`)
+    }
     const nextOffset = dataStart + Math.ceil(size / 512) * 512
+    if (nextOffset <= offset) {
+      throw new Error(`Corrupt tar entry offset did not advance at byte ${offset}`)
+    }
 
     if (typeFlag === 'L') {
       pendingLongName = tar.subarray(dataStart, dataEnd).toString('utf8').replace(/\0.*$/, '')
@@ -170,6 +200,8 @@ export function extractTarGz(tgzPath, destDir) {
       const paxText = tar.subarray(dataStart, dataEnd).toString('utf8')
       const match = /\d+ path=([^\n]+)\n/.exec(paxText)
       if (match) pendingLongName = match[1]
+    } else if (typeFlag === '1' || typeFlag === '2') {
+      throw new Error(`Refusing to extract link entry from plugin archive: ${pendingLongName ?? nameRaw}`)
     } else {
       const fullPath = pendingLongName ?? (prefixRaw ? `${prefixRaw}/${nameRaw}` : nameRaw)
       pendingLongName = null
@@ -182,6 +214,9 @@ export function extractTarGz(tgzPath, destDir) {
         if (typeFlag === '5') {
           mkdirSync(outPath, { recursive: true })
         } else if (typeFlag === '0' || typeFlag === '\0') {
+          if (extractedFiles >= MAX_TAR_FILES) {
+            throw new Error(`Archive exceeds maximum allowed file count (${MAX_TAR_FILES})`)
+          }
           mkdirSync(path.dirname(outPath), { recursive: true })
           writeFileSync(outPath, tar.subarray(dataStart, dataEnd))
           extractedFiles++
@@ -316,9 +351,10 @@ export function backupPluginStateAndConfig(llbotRoot, packageName, options = {})
         randomHistory: info.stateData['random-history.json'] || {},
         judgeSessions: info.stateData['judge-sessions.json'] || {},
         summaryCache: info.stateData['summary-cache.json'] || {},
-        llbotPluginEntries: info.pluginEntries,
+        llbotPluginEntries: redactSensitiveConfig(info.pluginEntries),
+        llbotConfigHash: info.configHash,
       }
-      writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+      writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
       backupFile = outPath
 
       // Prune excess snapshots in backupsDir
