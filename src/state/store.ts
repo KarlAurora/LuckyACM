@@ -1,6 +1,9 @@
+import { existsSync } from 'node:fs'
+import { mkdir, readdir, readFile, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { ALL_CONTEST_PLATFORMS, type PluginConfig } from '../config.js'
 import type {
+  AcmStateSnapshot,
   ActiveJudgeSession,
   ContestPlatform,
   DailyProblemRecord,
@@ -8,18 +11,37 @@ import type {
   GroupConfigPatch,
   JudgeAttempt,
   LogEntry,
+  PersistedSummaryEntry,
   PluginLogger,
   RandomPickRecord,
+  StateBackupInfo,
+  StateImportResult,
+  StateMeta,
 } from '../types.js'
 import { atomicWriteJson, readJsonFileSafely } from '../utils/storage.js'
 import { formatErrorMessage } from '../utils/text.js'
 import { normalizePushTime } from '../utils/time.js'
 
+export const STATE_SCHEMA_VERSION = 1
 const MAX_LOG_ENTRIES = 200
 const MAX_ALERTED_CONTEST_KEYS = 80
+const MAX_RANDOM_HISTORY_PER_GROUP = 40
+const MAX_SUMMARY_CACHE_ENTRIES = 200
+const MAX_BACKUP_FILES = 20
+const BACKUPS_SUBDIR = 'backups'
+const BACKUP_FILENAME_RE = /^[A-Za-z0-9._-]+\.json$/
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const EPHEMERAL_GROUP_IDS = new Set(['preview'])
 
 const VALID_PLATFORMS = new Set<ContestPlatform>(ALL_CONTEST_PLATFORMS)
+
+type PersistFileKey =
+  | 'groups'
+  | 'dailyHistory'
+  | 'randomHistory'
+  | 'judgeSessions'
+  | 'summaryCache'
+  | 'meta'
 
 function isSafeKey(key: string): boolean {
   return Boolean(key) && !UNSAFE_KEYS.has(key)
@@ -37,22 +59,94 @@ function sanitizePlatforms(platforms: ContestPlatform[]): ContestPlatform[] {
   return [...new Set(platforms.filter((p) => VALID_PLATFORMS.has(p)))]
 }
 
+function sanitizeReasonSlug(reason: string): string {
+  const cleaned = reason
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+  return cleaned || 'snapshot'
+}
+
+function formatBackupTimestamp(nowMs: number): string {
+  const d = new Date(nowMs)
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0')
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${pad(d.getMilliseconds(), 3)}`
+}
+
+function mapToRecord<T>(map: Map<string, T>): Record<string, T> {
+  const out: Record<string, T> = {}
+  for (const [key, value] of map.entries()) {
+    out[key] = value
+  }
+  return out
+}
+
+function mergeDailyRecords(
+  primary: DailyProblemRecord[],
+  secondary: DailyProblemRecord[],
+  limit: number,
+): DailyProblemRecord[] {
+  const byDate = new Map<string, DailyProblemRecord>()
+  for (const rec of [...secondary, ...primary]) {
+    if (!rec || typeof rec !== 'object' || !rec.dateKey || !rec.problem) continue
+    const existing = byDate.get(rec.dateKey)
+    if (!existing || (rec.pushedAtMs ?? 0) >= (existing.pushedAtMs ?? 0)) {
+      byDate.set(rec.dateKey, rec)
+    }
+  }
+  return [...byDate.values()]
+    .sort((a, b) => (b.pushedAtMs ?? 0) - (a.pushedAtMs ?? 0))
+    .slice(0, limit)
+}
+
+function mergeRandomRecords(
+  primary: RandomPickRecord[],
+  secondary: RandomPickRecord[],
+  limit: number,
+): RandomPickRecord[] {
+  const seen = new Map<string, RandomPickRecord>()
+  for (const rec of [...secondary, ...primary]) {
+    if (!rec || typeof rec !== 'object' || !rec.problem?.key) continue
+    const key = `${rec.pickedAtMs ?? 0}:${rec.problem.key}`
+    seen.set(key, rec)
+  }
+  return [...seen.values()]
+    .sort((a, b) => (b.pickedAtMs ?? 0) - (a.pickedAtMs ?? 0))
+    .slice(0, limit)
+}
+
 /**
- * Manages persisted per-group ACM settings, daily problem history, active solution-judge sessions,
- * and in-memory runtime logs for the WebUI console.
+ * Manages persisted per-group ACM settings, daily & random problem histories,
+ * active solution-judge sessions, AI summary cache, automatic pre-upgrade backups,
+ * snapshot export/import, and in-memory runtime logs for the WebUI console.
  */
 export class AcmStateStore {
   private readonly groups = new Map<string, GroupAcmSettings>()
   private readonly dailyHistory = new Map<string, DailyProblemRecord[]>()
   private readonly randomHistory = new Map<string, RandomPickRecord[]>()
   private readonly judgeSessions = new Map<string, ActiveJudgeSession>()
+  private readonly summaryCache = new Map<string, PersistedSummaryEntry>()
   private readonly logs: LogEntry[] = []
+
+  // Tracks dirty state mutated before `dataDir` attaches so no early writes are ever dropped
+  private readonly dirtyFiles = new Set<PersistFileKey>()
+  private readonly dirtyGroups = new Set<string>()
+  private readonly dirtyDailyGroups = new Set<string>()
+  private readonly dirtyRandomGroups = new Set<string>()
+  private readonly dirtySessionGroups = new Set<string>()
+  private readonly dirtySummaryKeys = new Set<string>()
+
   private dataDir: string | null = null
+  private hasLoadedFromDisk = false
+  private lastSavedAtMs: number | null = null
   private saveQueue: Promise<void> = Promise.resolve()
+  private readonly writeGen = new Map<PersistFileKey, number>()
 
   constructor(
     private getConfig: () => PluginConfig,
     private readonly logger?: PluginLogger,
+    private readonly pluginVersion = '0.1.0',
   ) {}
 
   setDataDir(dir: string | null): void {
@@ -63,38 +157,154 @@ export class AcmStateStore {
     return this.dataDir
   }
 
-  /** Loads persisted files from `dataDir` and ensures `config.seedGroups` exist. */
+  getPersistenceInfo() {
+    return {
+      isPersistent: Boolean(this.dataDir),
+      dataDir: this.dataDir,
+      hasLoadedFromDisk: this.hasLoadedFromDisk,
+      lastSavedAtMs: this.lastSavedAtMs,
+      schemaVersion: STATE_SCHEMA_VERSION,
+      pluginVersion: this.pluginVersion,
+      pendingDirtyCount: this.dirtyFiles.size,
+    }
+  }
+
+  /**
+   * Loads persisted files from `dataDir`, merges safely with any pre-attach in-memory mutations,
+   * automatically snapshots existing state on plugin upgrade, syncs `seedGroups`, and flushes
+   * any dirty writes that occurred before storage attached.
+   */
   async load(): Promise<void> {
     if (this.dataDir) {
-      const groupsRaw = await readJsonFileSafely<Record<string, Partial<GroupAcmSettings>>>(
-        path.join(this.dataDir, 'groups.json'),
-        {},
-      )
+      const [groupsRaw, historyRaw, randomRaw, sessionsRaw, summariesRaw, metaRaw] = await Promise.all([
+        readJsonFileSafely<Record<string, Partial<GroupAcmSettings>>>(
+          path.join(this.dataDir, 'groups.json'),
+          {},
+        ),
+        readJsonFileSafely<Record<string, DailyProblemRecord[]>>(
+          path.join(this.dataDir, 'daily-history.json'),
+          {},
+        ),
+        readJsonFileSafely<Record<string, RandomPickRecord[]>>(
+          path.join(this.dataDir, 'random-history.json'),
+          {},
+        ),
+        readJsonFileSafely<Record<string, ActiveJudgeSession>>(
+          path.join(this.dataDir, 'judge-sessions.json'),
+          {},
+        ),
+        readJsonFileSafely<Record<string, PersistedSummaryEntry>>(
+          path.join(this.dataDir, 'summary-cache.json'),
+          {},
+        ),
+        readJsonFileSafely<Partial<StateMeta> | null>(
+          path.join(this.dataDir, 'state-meta.json'),
+          null,
+        ),
+      ])
+
+      const hasDiskState =
+        Object.keys(groupsRaw).length > 0 ||
+        Object.keys(historyRaw).length > 0 ||
+        Object.keys(randomRaw).length > 0 ||
+        Object.keys(sessionsRaw).length > 0
+
+      // Hydrate groups without clobbering newer in-memory mutations made before `dataDir` attached
       for (const [groupId, raw] of Object.entries(groupsRaw)) {
         if (!isSafeKey(groupId) || !raw || typeof raw !== 'object') continue
-        this.groups.set(groupId, this.hydrateGroup(groupId, raw))
+        const hydrated = this.hydrateGroup(groupId, raw)
+        const existing = this.groups.get(groupId)
+        if (!existing || !this.dirtyGroups.has(groupId) || hydrated.updatedAtMs > existing.updatedAtMs) {
+          this.groups.set(groupId, hydrated)
+        }
       }
 
-      const historyRaw = await readJsonFileSafely<Record<string, DailyProblemRecord[]>>(
-        path.join(this.dataDir, 'daily-history.json'),
-        {},
-      )
+      const historyLimit = this.getConfig().dailyProblem.historyLimit
       for (const [groupId, records] of Object.entries(historyRaw)) {
         if (!isSafeKey(groupId) || !Array.isArray(records)) continue
-        this.dailyHistory.set(groupId, records.slice(0, this.getConfig().dailyProblem.historyLimit))
+        const existing = this.dailyHistory.get(groupId) ?? []
+        const merged = this.dirtyDailyGroups.has(groupId)
+          ? mergeDailyRecords(existing, records, historyLimit)
+          : mergeDailyRecords(records, existing, historyLimit)
+        this.dailyHistory.set(groupId, merged)
       }
 
-      const sessionsRaw = await readJsonFileSafely<Record<string, ActiveJudgeSession>>(
-        path.join(this.dataDir, 'judge-sessions.json'),
-        {},
-      )
+      for (const [groupId, records] of Object.entries(randomRaw)) {
+        if (!isSafeKey(groupId) || !Array.isArray(records)) continue
+        const existing = this.randomHistory.get(groupId) ?? []
+        const merged = this.dirtyRandomGroups.has(groupId)
+          ? mergeRandomRecords(existing, records, MAX_RANDOM_HISTORY_PER_GROUP)
+          : mergeRandomRecords(records, existing, MAX_RANDOM_HISTORY_PER_GROUP)
+        this.randomHistory.set(groupId, merged)
+      }
+
       for (const [groupId, session] of Object.entries(sessionsRaw)) {
         if (!isSafeKey(groupId) || !session || typeof session !== 'object' || !session.problem) continue
-        this.judgeSessions.set(groupId, session)
+        const existing = this.judgeSessions.get(groupId)
+        if (
+          !existing ||
+          !this.dirtySessionGroups.has(groupId) ||
+          (session.selectedAtMs ?? 0) > (existing.selectedAtMs ?? 0)
+        ) {
+          this.judgeSessions.set(groupId, session)
+        }
+      }
+
+      for (const [key, entry] of Object.entries(summariesRaw)) {
+        if (!isSafeKey(key) || !entry || typeof entry.summary !== 'string' || !entry.summary.trim()) {
+          continue
+        }
+        const existing = this.summaryCache.get(key)
+        const normalized: PersistedSummaryEntry = {
+          summary: entry.summary.trim(),
+          source: entry.source === 'fallback' ? 'fallback' : 'ai',
+          ...(typeof entry.usedBackend === 'string' && entry.usedBackend
+            ? { usedBackend: entry.usedBackend }
+            : {}),
+          updatedAtMs:
+            typeof entry.updatedAtMs === 'number' && Number.isFinite(entry.updatedAtMs)
+              ? entry.updatedAtMs
+              : Date.now(),
+        }
+        if (!existing || !this.dirtySummaryKeys.has(key) || normalized.updatedAtMs > existing.updatedAtMs) {
+          this.summaryCache.set(key, normalized)
+        }
+      }
+      this.trimSummaryCache()
+
+      // Automatic safety snapshot when upgrading plugin version or migrating legacy state
+      const shouldAutoBackup = !this.hasLoadedFromDisk && hasDiskState
+      if (shouldAutoBackup) {
+        const prevVersion = typeof metaRaw?.pluginVersion === 'string' ? metaRaw.pluginVersion.trim() : ''
+        const prevSchema = typeof metaRaw?.schemaVersion === 'number' ? metaRaw.schemaVersion : 0
+        if (!prevVersion) {
+          await this.createBackup(`pre-migration-${this.pluginVersion}`).catch((err) => {
+            this.logger?.warn(`创建迁移前状态快照失败：${formatErrorMessage(err)}`)
+          })
+        } else if (prevVersion !== this.pluginVersion || prevSchema < STATE_SCHEMA_VERSION) {
+          await this.createBackup(`pre-upgrade-${prevVersion}-to-${this.pluginVersion}`).catch((err) => {
+            this.logger?.warn(`创建版本升级前状态快照失败：${formatErrorMessage(err)}`)
+          })
+        }
+      }
+
+      this.hasLoadedFromDisk = true
+
+      // Ensure state-meta.json records current version/schema
+      if (
+        !metaRaw ||
+        metaRaw.pluginVersion !== this.pluginVersion ||
+        metaRaw.schemaVersion !== STATE_SCHEMA_VERSION
+      ) {
+        this.dirtyFiles.add('meta')
       }
     }
 
     await this.syncSeedGroups()
+
+    if (this.dataDir && this.dirtyFiles.size > 0) {
+      await this.flush()
+    }
   }
 
   /** Ensures any `config.seedGroups` entries are initialized without overriding existing group edits. */
@@ -111,11 +321,13 @@ export class AcmStateStore {
         created.contestReminder.enabled = seed.contestReminderEnabled
         created.dailyProblem.enabled = seed.dailyProblemEnabled
         this.groups.set(groupId, created)
+        this.dirtyGroups.add(groupId)
         mutated = true
       } else if (seed.botSid) {
         const existing = this.groups.get(groupId)!
         if (!existing.botSid) {
           existing.botSid = seed.botSid
+          this.dirtyGroups.add(groupId)
           mutated = true
         }
       }
@@ -279,18 +491,38 @@ export class AcmStateStore {
 
   getOrCreateGroup(
     groupId: string,
-    meta: { botSid?: string; groupName?: string } = {},
+    meta: { botSid?: string; groupName?: string; persist?: boolean } = {},
   ): GroupAcmSettings {
     if (!isSafeKey(groupId)) {
       throw new Error(`非法的群 ID：${groupId}`)
     }
+    const shouldPersist = meta.persist ?? !EPHEMERAL_GROUP_IDS.has(groupId)
     let group = this.groups.get(groupId)
+    let mutated = false
     if (!group) {
       group = this.createDefaultGroup(groupId, meta)
-      this.groups.set(groupId, group)
+      if (shouldPersist) {
+        this.groups.set(groupId, group)
+        this.dirtyGroups.add(groupId)
+        mutated = true
+      }
     } else {
-      if (meta.botSid && group.botSid !== meta.botSid) group.botSid = meta.botSid
-      if (meta.groupName && group.groupName !== meta.groupName) group.groupName = meta.groupName
+      if (meta.botSid && group.botSid !== meta.botSid) {
+        group.botSid = meta.botSid
+        mutated = true
+      }
+      if (meta.groupName && group.groupName !== meta.groupName) {
+        group.groupName = meta.groupName
+        mutated = true
+      }
+      if (mutated) {
+        group.updatedAtMs = Date.now()
+        this.dirtyGroups.add(groupId)
+      }
+    }
+
+    if (mutated && shouldPersist) {
+      void this.persistGroups()
     }
     return group
   }
@@ -301,10 +533,20 @@ export class AcmStateStore {
 
   async deleteGroup(groupId: string): Promise<boolean> {
     const deleted = this.groups.delete(groupId)
-    this.dailyHistory.delete(groupId)
-    this.judgeSessions.delete(groupId)
-    if (deleted) {
-      await Promise.all([this.persistGroups(), this.persistHistory(), this.persistSessions()])
+    const hadDaily = this.dailyHistory.delete(groupId)
+    const hadRandom = this.randomHistory.delete(groupId)
+    const hadSession = this.judgeSessions.delete(groupId)
+    if (deleted || hadDaily || hadRandom || hadSession) {
+      this.dirtyGroups.add(groupId)
+      this.dirtyDailyGroups.add(groupId)
+      this.dirtyRandomGroups.add(groupId)
+      this.dirtySessionGroups.add(groupId)
+      await Promise.all([
+        this.persistGroups(),
+        this.persistHistory(),
+        this.persistRandomHistory(),
+        this.persistSessions(),
+      ])
     }
     return deleted
   }
@@ -317,7 +559,11 @@ export class AcmStateStore {
     const group = this.getOrCreateGroup(groupId, {
       botSid: patch.botSid,
       groupName: patch.groupName,
+      persist: false,
     })
+    if (!this.groups.has(groupId)) {
+      this.groups.set(groupId, group)
+    }
     const changes: string[] = []
 
     if (typeof patch.botSid === 'string') {
@@ -377,9 +623,10 @@ export class AcmStateStore {
     if (patch.scoreboard) {
       const sb = patch.scoreboard
       if ('boundContestPath' in sb) {
-        const nextPath = typeof sb.boundContestPath === 'string' && sb.boundContestPath.trim()
-          ? sb.boundContestPath.trim()
-          : undefined
+        const nextPath =
+          typeof sb.boundContestPath === 'string' && sb.boundContestPath.trim()
+            ? sb.boundContestPath.trim()
+            : undefined
         if (nextPath !== group.scoreboard.boundContestPath) {
           group.scoreboard.boundContestPath = nextPath
           changes.push(`绑定外榜赛事：${nextPath ?? '自动检测进行中赛事'}`)
@@ -504,19 +751,23 @@ export class AcmStateStore {
     }
 
     group.updatedAtMs = Date.now()
+    this.dirtyGroups.add(groupId)
     await this.persistGroups()
     return { group, changes }
   }
 
   async markContestDailySent(groupId: string, dateKey: string): Promise<void> {
-    const group = this.getOrCreateGroup(groupId)
+    const group = this.getOrCreateGroup(groupId, { persist: false })
+    if (!this.groups.has(groupId)) this.groups.set(groupId, group)
     group.contestReminder.lastDailyDate = dateKey
     group.updatedAtMs = Date.now()
+    this.dirtyGroups.add(groupId)
     await this.persistGroups()
   }
 
   async markContestPreAlertSent(groupId: string, contestKey: string): Promise<void> {
-    const group = this.getOrCreateGroup(groupId)
+    const group = this.getOrCreateGroup(groupId, { persist: false })
+    if (!this.groups.has(groupId)) this.groups.set(groupId, group)
     if (!group.contestReminder.alertedContestKeys.includes(contestKey)) {
       group.contestReminder.alertedContestKeys.push(contestKey)
       if (group.contestReminder.alertedContestKeys.length > MAX_ALERTED_CONTEST_KEYS) {
@@ -524,6 +775,7 @@ export class AcmStateStore {
           group.contestReminder.alertedContestKeys.slice(-MAX_ALERTED_CONTEST_KEYS)
       }
       group.updatedAtMs = Date.now()
+      this.dirtyGroups.add(groupId)
       await this.persistGroups()
     }
   }
@@ -533,11 +785,13 @@ export class AcmStateStore {
     record: DailyProblemRecord,
     options: { markScheduledPush?: boolean } = {},
   ): Promise<void> {
-    const group = this.getOrCreateGroup(groupId)
+    const group = this.getOrCreateGroup(groupId, { persist: false })
+    if (!this.groups.has(groupId)) this.groups.set(groupId, group)
     if (options.markScheduledPush) {
       group.dailyProblem.lastPushedDate = record.dateKey
     }
     group.updatedAtMs = Date.now()
+    this.dirtyGroups.add(groupId)
 
     const list = this.dailyHistory.get(groupId) ?? []
     const existingIdx = list.findIndex((item) => item.dateKey === record.dateKey)
@@ -548,14 +802,17 @@ export class AcmStateStore {
     const maxLen = this.getConfig().dailyProblem.historyLimit
     if (list.length > maxLen) list.length = maxLen
     this.dailyHistory.set(groupId, list)
+    this.dirtyDailyGroups.add(groupId)
 
     await Promise.all([this.persistGroups(), this.persistHistory()])
   }
 
   async markDailyScheduledSent(groupId: string, dateKey: string): Promise<void> {
-    const group = this.getOrCreateGroup(groupId)
+    const group = this.getOrCreateGroup(groupId, { persist: false })
+    if (!this.groups.has(groupId)) this.groups.set(groupId, group)
     group.dailyProblem.lastPushedDate = dateKey
     group.updatedAtMs = Date.now()
+    this.dirtyGroups.add(groupId)
     await this.persistGroups()
   }
 
@@ -573,14 +830,20 @@ export class AcmStateStore {
 
   async clearDailyHistory(groupId: string): Promise<void> {
     this.dailyHistory.delete(groupId)
+    this.dirtyDailyGroups.add(groupId)
     await this.persistHistory()
   }
 
-  recordRandomPick(groupId: string, record: RandomPickRecord): void {
+  async recordRandomPick(groupId: string, record: RandomPickRecord): Promise<void> {
+    if (!isSafeKey(groupId)) return
     const list = this.randomHistory.get(groupId) ?? []
     list.unshift(record)
-    if (list.length > 40) list.length = 40
+    if (list.length > MAX_RANDOM_HISTORY_PER_GROUP) list.length = MAX_RANDOM_HISTORY_PER_GROUP
     this.randomHistory.set(groupId, list)
+    if (!EPHEMERAL_GROUP_IDS.has(groupId)) {
+      this.dirtyRandomGroups.add(groupId)
+      await this.persistRandomHistory()
+    }
   }
 
   getRecentRandomPicks(groupId: string): RandomPickRecord[] {
@@ -602,6 +865,7 @@ export class AcmStateStore {
   async setJudgeSession(groupId: string, session: ActiveJudgeSession): Promise<void> {
     if (!isSafeKey(groupId)) return
     this.judgeSessions.set(groupId, session)
+    this.dirtySessionGroups.add(groupId)
     await this.persistSessions()
   }
 
@@ -613,13 +877,323 @@ export class AcmStateStore {
     if (session.attempts.length > maxAttempts) {
       session.attempts.length = maxAttempts
     }
+    this.dirtySessionGroups.add(groupId)
     await this.persistSessions()
   }
 
   async clearJudgeSession(groupId: string): Promise<boolean> {
     const existed = this.judgeSessions.delete(groupId)
-    if (existed) await this.persistSessions()
+    if (existed) {
+      this.dirtySessionGroups.add(groupId)
+      await this.persistSessions()
+    }
     return existed
+  }
+
+  getSummaryCacheEntries(): Record<string, PersistedSummaryEntry> {
+    return mapToRecord(this.summaryCache)
+  }
+
+  async setSummaryCacheEntry(problemKey: string, entry: PersistedSummaryEntry): Promise<void> {
+    if (!isSafeKey(problemKey) || !entry.summary.trim()) return
+    this.summaryCache.set(problemKey, entry)
+    this.trimSummaryCache()
+    this.dirtySummaryKeys.add(problemKey)
+    await this.persistSummaryCache()
+  }
+
+  private trimSummaryCache(): void {
+    if (this.summaryCache.size <= MAX_SUMMARY_CACHE_ENTRIES) return
+    const ordered = [...this.summaryCache.entries()].sort(
+      (a, b) => (a[1].updatedAtMs ?? 0) - (b[1].updatedAtMs ?? 0),
+    )
+    const excess = this.summaryCache.size - MAX_SUMMARY_CACHE_ENTRIES
+    for (let i = 0; i < excess; i++) {
+      this.summaryCache.delete(ordered[i][0])
+    }
+  }
+
+  /** Builds a complete, versioned JSON snapshot of all persisted group configs and runtime states. */
+  exportSnapshot(reason?: string): AcmStateSnapshot {
+    const nonEphemeralRandom: Record<string, RandomPickRecord[]> = {}
+    for (const [groupId, list] of this.randomHistory.entries()) {
+      if (!EPHEMERAL_GROUP_IDS.has(groupId)) nonEphemeralRandom[groupId] = list
+    }
+
+    return {
+      format: 'lucky-acm-state-backup',
+      schemaVersion: STATE_SCHEMA_VERSION,
+      pluginVersion: this.pluginVersion,
+      exportedAtMs: Date.now(),
+      ...(reason ? { reason } : {}),
+      groups: mapToRecord(this.groups),
+      dailyHistory: mapToRecord(this.dailyHistory),
+      randomHistory: nonEphemeralRandom,
+      judgeSessions: mapToRecord(this.judgeSessions),
+      summaryCache: mapToRecord(this.summaryCache),
+    }
+  }
+
+  /** Saves a timestamped snapshot into `<dataDir>/backups/` and prunes old snapshots beyond limit. */
+  async createBackup(reason = 'manual'): Promise<StateBackupInfo> {
+    if (!this.dataDir) {
+      throw new Error('持久化目录尚未挂载，无法写入本地状态快照')
+    }
+    const snapshot = this.exportSnapshot(reason)
+    const backupsDir = path.join(this.dataDir, BACKUPS_SUBDIR)
+    await mkdir(backupsDir, { recursive: true })
+    const fileName = `${sanitizeReasonSlug(reason)}-${formatBackupTimestamp(snapshot.exportedAtMs)}.json`
+    const fullPath = path.join(backupsDir, fileName)
+    await atomicWriteJson(fullPath, snapshot, { keepBackup: false })
+    const st = await stat(fullPath)
+    await this.pruneBackups(backupsDir)
+
+    return {
+      fileName,
+      createdAtMs: snapshot.exportedAtMs,
+      sizeBytes: st.size,
+      reason: snapshot.reason,
+      pluginVersion: snapshot.pluginVersion,
+      groupCount: Object.keys(snapshot.groups).length,
+      judgeSessionCount: Object.keys(snapshot.judgeSessions).length,
+    }
+  }
+
+  /** Lists available state snapshots in `<dataDir>/backups/` sorted newest first. */
+  async listBackups(): Promise<StateBackupInfo[]> {
+    if (!this.dataDir) return []
+    const backupsDir = path.join(this.dataDir, BACKUPS_SUBDIR)
+    if (!existsSync(backupsDir)) return []
+
+    const entries = await readdir(backupsDir, { withFileTypes: true })
+    const infos: StateBackupInfo[] = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !BACKUP_FILENAME_RE.test(entry.name)) continue
+      const fullPath = path.join(backupsDir, entry.name)
+      try {
+        const [st, raw] = await Promise.all([stat(fullPath), readFile(fullPath, 'utf8')])
+        const parsed = JSON.parse(raw) as Partial<AcmStateSnapshot>
+        infos.push({
+          fileName: entry.name,
+          createdAtMs:
+            typeof parsed.exportedAtMs === 'number' && Number.isFinite(parsed.exportedAtMs)
+              ? parsed.exportedAtMs
+              : st.mtimeMs,
+          sizeBytes: st.size,
+          reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+          pluginVersion: typeof parsed.pluginVersion === 'string' ? parsed.pluginVersion : undefined,
+          groupCount:
+            parsed.groups && typeof parsed.groups === 'object' ? Object.keys(parsed.groups).length : 0,
+          judgeSessionCount:
+            parsed.judgeSessions && typeof parsed.judgeSessions === 'object'
+              ? Object.keys(parsed.judgeSessions).length
+              : 0,
+        })
+      } catch {
+        // Ignore unreadable backup files
+      }
+    }
+    return infos.sort((a, b) => b.createdAtMs - a.createdAtMs)
+  }
+
+  /**
+   * Restores state from a snapshot payload.
+   * Defaults to non-destructive `merge` mode and automatically saves a `pre-import` rollback backup first.
+   */
+  async importSnapshot(
+    raw: unknown,
+    options: { mode?: 'merge' | 'replace' } = {},
+  ): Promise<StateImportResult> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('无效的状态备份数据：必须是 JSON 对象')
+    }
+    const payload = raw as Partial<AcmStateSnapshot>
+    if (
+      payload.format !== undefined &&
+      payload.format !== 'lucky-acm-state-backup'
+    ) {
+      throw new Error(`不支持的备份格式：${String(payload.format)}`)
+    }
+
+    const mode = options.mode === 'replace' ? 'replace' : 'merge'
+    let preImportBackupFile: string | undefined
+    const hasCurrentState =
+      this.groups.size > 0 ||
+      this.dailyHistory.size > 0 ||
+      this.randomHistory.size > 0 ||
+      this.judgeSessions.size > 0
+    if (this.dataDir && hasCurrentState) {
+      const backup = await this.createBackup(`pre-import-${mode}`)
+      preImportBackupFile = backup.fileName
+    }
+
+    if (mode === 'replace') {
+      this.groups.clear()
+      this.dailyHistory.clear()
+      this.randomHistory.clear()
+      this.judgeSessions.clear()
+      this.summaryCache.clear()
+    }
+
+    let groupsImported = 0
+    if (payload.groups && typeof payload.groups === 'object' && !Array.isArray(payload.groups)) {
+      for (const [groupId, rawGroup] of Object.entries(payload.groups)) {
+        if (!isSafeKey(groupId) || !rawGroup || typeof rawGroup !== 'object') continue
+        this.groups.set(groupId, this.hydrateGroup(groupId, rawGroup))
+        this.dirtyGroups.add(groupId)
+        groupsImported++
+      }
+    }
+
+    let dailyHistoryGroups = 0
+    const historyLimit = this.getConfig().dailyProblem.historyLimit
+    if (
+      payload.dailyHistory &&
+      typeof payload.dailyHistory === 'object' &&
+      !Array.isArray(payload.dailyHistory)
+    ) {
+      for (const [groupId, records] of Object.entries(payload.dailyHistory)) {
+        if (!isSafeKey(groupId) || !Array.isArray(records)) continue
+        const existing = mode === 'merge' ? (this.dailyHistory.get(groupId) ?? []) : []
+        this.dailyHistory.set(groupId, mergeDailyRecords(records, existing, historyLimit))
+        this.dirtyDailyGroups.add(groupId)
+        dailyHistoryGroups++
+      }
+    }
+
+    let randomHistoryGroups = 0
+    if (
+      payload.randomHistory &&
+      typeof payload.randomHistory === 'object' &&
+      !Array.isArray(payload.randomHistory)
+    ) {
+      for (const [groupId, records] of Object.entries(payload.randomHistory)) {
+        if (!isSafeKey(groupId) || !Array.isArray(records)) continue
+        const existing = mode === 'merge' ? (this.randomHistory.get(groupId) ?? []) : []
+        this.randomHistory.set(
+          groupId,
+          mergeRandomRecords(records, existing, MAX_RANDOM_HISTORY_PER_GROUP),
+        )
+        this.dirtyRandomGroups.add(groupId)
+        randomHistoryGroups++
+      }
+    }
+
+    let judgeSessionsImported = 0
+    if (
+      payload.judgeSessions &&
+      typeof payload.judgeSessions === 'object' &&
+      !Array.isArray(payload.judgeSessions)
+    ) {
+      for (const [groupId, session] of Object.entries(payload.judgeSessions)) {
+        if (!isSafeKey(groupId) || !session || typeof session !== 'object' || !session.problem) continue
+        this.judgeSessions.set(groupId, session)
+        this.dirtySessionGroups.add(groupId)
+        judgeSessionsImported++
+      }
+    }
+
+    let summariesImported = 0
+    if (
+      payload.summaryCache &&
+      typeof payload.summaryCache === 'object' &&
+      !Array.isArray(payload.summaryCache)
+    ) {
+      for (const [key, entry] of Object.entries(payload.summaryCache)) {
+        if (!isSafeKey(key) || !entry || typeof entry.summary !== 'string' || !entry.summary.trim()) {
+          continue
+        }
+        this.summaryCache.set(key, {
+          summary: entry.summary.trim(),
+          source: entry.source === 'fallback' ? 'fallback' : 'ai',
+          ...(typeof entry.usedBackend === 'string' && entry.usedBackend
+            ? { usedBackend: entry.usedBackend }
+            : {}),
+          updatedAtMs:
+            typeof entry.updatedAtMs === 'number' && Number.isFinite(entry.updatedAtMs)
+              ? entry.updatedAtMs
+              : Date.now(),
+        })
+        this.dirtySummaryKeys.add(key)
+        summariesImported++
+      }
+      this.trimSummaryCache()
+    }
+
+    await this.syncSeedGroups()
+    await Promise.all([
+      this.persistGroups(),
+      this.persistHistory(),
+      this.persistRandomHistory(),
+      this.persistSessions(),
+      this.persistSummaryCache(),
+      this.persistMeta(),
+    ])
+    await this.flush()
+
+    return {
+      mode,
+      groupsImported,
+      dailyHistoryGroups,
+      randomHistoryGroups,
+      judgeSessionsImported,
+      summariesImported,
+      ...(preImportBackupFile ? { preImportBackupFile } : {}),
+    }
+  }
+
+  /** Restores a previously saved snapshot file from `<dataDir>/backups/`. */
+  async restoreBackup(
+    fileName: string,
+    options: { mode?: 'merge' | 'replace' } = {},
+  ): Promise<StateImportResult> {
+    if (!this.dataDir) {
+      throw new Error('持久化目录尚未挂载，无法恢复快照')
+    }
+    const clean = path.basename(String(fileName ?? '').trim())
+    if (!clean || clean !== fileName || !BACKUP_FILENAME_RE.test(clean)) {
+      throw new Error(`非法的备份文件名：${fileName}`)
+    }
+    const fullPath = path.join(this.dataDir, BACKUPS_SUBDIR, clean)
+    if (!existsSync(fullPath)) {
+      throw new Error(`未找到备份快照：${clean}`)
+    }
+    const raw = await readFile(fullPath, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    return this.importSnapshot(parsed, options)
+  }
+
+  private async pruneBackups(backupsDir: string): Promise<void> {
+    const entries = await readdir(backupsDir, { withFileTypes: true }).catch(() => [])
+    const files: Array<{ fullPath: string; mtimeMs: number }> = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !BACKUP_FILENAME_RE.test(entry.name)) continue
+      const fullPath = path.join(backupsDir, entry.name)
+      const st = await stat(fullPath).catch(() => null)
+      if (st) files.push({ fullPath, mtimeMs: st.mtimeMs })
+    }
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const old of files.slice(MAX_BACKUP_FILES)) {
+      await unlink(old.fullPath).catch(() => {})
+    }
+  }
+
+  /** Flushes all pending dirty files and waits for every queued disk write to finish cleanly. */
+  async flush(): Promise<void> {
+    if (this.dataDir && this.dirtyFiles.size > 0) {
+      const pending = [...this.dirtyFiles]
+      const tasks: Array<Promise<void>> = []
+      for (const key of pending) {
+        if (key === 'groups') tasks.push(this.persistGroups())
+        else if (key === 'dailyHistory') tasks.push(this.persistHistory())
+        else if (key === 'randomHistory') tasks.push(this.persistRandomHistory())
+        else if (key === 'judgeSessions') tasks.push(this.persistSessions())
+        else if (key === 'summaryCache') tasks.push(this.persistSummaryCache())
+        else if (key === 'meta') tasks.push(this.persistMeta())
+      }
+      await Promise.all(tasks)
+    }
+    await this.saveQueue
   }
 
   addLog(level: LogEntry['level'], message: string): void {
@@ -637,11 +1211,20 @@ export class AcmStateStore {
     this.logs.length = 0
   }
 
-  private enqueueWrite(fileName: string, payload: unknown): Promise<void> {
+  private enqueueWrite(key: PersistFileKey, fileName: string, payload: unknown): Promise<void> {
+    const gen = (this.writeGen.get(key) ?? 0) + 1
+    this.writeGen.set(key, gen)
+    this.dirtyFiles.add(key)
     if (!this.dataDir) return Promise.resolve()
     const targetPath = path.join(this.dataDir, fileName)
     this.saveQueue = this.saveQueue
-      .then(() => atomicWriteJson(targetPath, payload))
+      .then(async () => {
+        await atomicWriteJson(targetPath, payload)
+        if (this.writeGen.get(key) === gen) {
+          this.dirtyFiles.delete(key)
+        }
+        this.lastSavedAtMs = Date.now()
+      })
       .catch((err) => {
         this.logger?.warn(`持久化写入失败 (${fileName}): ${formatErrorMessage(err)}`)
       })
@@ -649,26 +1232,35 @@ export class AcmStateStore {
   }
 
   private persistGroups(): Promise<void> {
-    const obj: Record<string, GroupAcmSettings> = {}
-    for (const [key, value] of this.groups.entries()) {
-      obj[key] = value
-    }
-    return this.enqueueWrite('groups.json', obj)
+    return this.enqueueWrite('groups', 'groups.json', mapToRecord(this.groups))
   }
 
   private persistHistory(): Promise<void> {
-    const obj: Record<string, DailyProblemRecord[]> = {}
-    for (const [key, value] of this.dailyHistory.entries()) {
-      obj[key] = value
+    return this.enqueueWrite('dailyHistory', 'daily-history.json', mapToRecord(this.dailyHistory))
+  }
+
+  private persistRandomHistory(): Promise<void> {
+    const obj: Record<string, RandomPickRecord[]> = {}
+    for (const [key, value] of this.randomHistory.entries()) {
+      if (!EPHEMERAL_GROUP_IDS.has(key)) obj[key] = value
     }
-    return this.enqueueWrite('daily-history.json', obj)
+    return this.enqueueWrite('randomHistory', 'random-history.json', obj)
   }
 
   private persistSessions(): Promise<void> {
-    const obj: Record<string, ActiveJudgeSession> = {}
-    for (const [key, value] of this.judgeSessions.entries()) {
-      obj[key] = value
+    return this.enqueueWrite('judgeSessions', 'judge-sessions.json', mapToRecord(this.judgeSessions))
+  }
+
+  private persistSummaryCache(): Promise<void> {
+    return this.enqueueWrite('summaryCache', 'summary-cache.json', mapToRecord(this.summaryCache))
+  }
+
+  private persistMeta(): Promise<void> {
+    const meta: StateMeta = {
+      schemaVersion: STATE_SCHEMA_VERSION,
+      pluginVersion: this.pluginVersion,
+      updatedAtMs: Date.now(),
     }
-    return this.enqueueWrite('judge-sessions.json', obj)
+    return this.enqueueWrite('meta', 'state-meta.json', meta)
   }
 }

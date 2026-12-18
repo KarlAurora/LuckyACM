@@ -1,4 +1,4 @@
-import type { OjProblem, PluginLogger } from '../types.js'
+import type { OjProblem, PersistedSummaryEntry, PluginLogger } from '../types.js'
 import { formatErrorMessage, truncateText } from '../utils/text.js'
 import type { OjProblemService } from '../problems/fetcher.js'
 import type { AcmAiClient } from './client.js'
@@ -91,12 +91,15 @@ function cleanAiSummaryText(raw: string): string {
     .trim()
 }
 
+const MAX_SUMMARY_CACHE_ENTRIES = 200
+
 /**
  * Generates and caches a complete, constraint-preserving Chinese summary of an OJ problem
  * using the attached AI plugin (`ctx.ai` / OpenAI), with structured fallback when AI is absent.
  */
 export class ProblemSummarizer {
-  private readonly cache = new Map<string, ProblemSummaryOutput>()
+  private readonly cache = new Map<string, PersistedSummaryEntry>()
+  private onCacheUpdated?: (problemKey: string, entry: PersistedSummaryEntry) => void
 
   constructor(
     private readonly aiClient: AcmAiClient,
@@ -104,8 +107,64 @@ export class ProblemSummarizer {
     private readonly logger?: PluginLogger,
   ) {}
 
+  setPersistenceListener(listener?: (problemKey: string, entry: PersistedSummaryEntry) => void): void {
+    this.onCacheUpdated = listener
+  }
+
+  hydrateCache(entries: Record<string, PersistedSummaryEntry>): void {
+    for (const [key, entry] of Object.entries(entries)) {
+      if (!key || !entry || typeof entry.summary !== 'string' || !entry.summary.trim()) continue
+      const existing = this.cache.get(key)
+      const nextEntry: PersistedSummaryEntry = {
+        summary: entry.summary.trim(),
+        source: entry.source === 'fallback' ? 'fallback' : 'ai',
+        ...(entry.usedBackend ? { usedBackend: entry.usedBackend } : {}),
+        updatedAtMs:
+          typeof entry.updatedAtMs === 'number' && Number.isFinite(entry.updatedAtMs)
+            ? entry.updatedAtMs
+            : Date.now(),
+      }
+      if (!existing || nextEntry.updatedAtMs >= existing.updatedAtMs) {
+        this.cache.set(key, nextEntry)
+      }
+    }
+    this.trimCache()
+  }
+
+  exportCache(limit = MAX_SUMMARY_CACHE_ENTRIES): Record<string, PersistedSummaryEntry> {
+    const sorted = [...this.cache.entries()]
+      .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+      .slice(0, limit)
+    const out: Record<string, PersistedSummaryEntry> = {}
+    for (const [key, entry] of sorted) {
+      out[key] = entry
+    }
+    return out
+  }
+
   clearCache(): void {
     this.cache.clear()
+  }
+
+  private setCacheEntry(problemKey: string, result: ProblemSummaryOutput): void {
+    const entry: PersistedSummaryEntry = {
+      summary: result.summary,
+      source: result.source,
+      ...(result.usedBackend ? { usedBackend: result.usedBackend } : {}),
+      updatedAtMs: Date.now(),
+    }
+    this.cache.set(problemKey, entry)
+    this.trimCache()
+    this.onCacheUpdated?.(problemKey, entry)
+  }
+
+  private trimCache(): void {
+    if (this.cache.size <= MAX_SUMMARY_CACHE_ENTRIES) return
+    const ordered = [...this.cache.entries()].sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs)
+    const excess = this.cache.size - MAX_SUMMARY_CACHE_ENTRIES
+    for (let i = 0; i < excess; i++) {
+      this.cache.delete(ordered[i][0])
+    }
   }
 
   async summarize(
@@ -127,7 +186,11 @@ export class ProblemSummarizer {
       if (cached) {
         problem.statementSummary = cached.summary
         problem.summarySource = cached.source
-        return cached
+        return {
+          summary: cached.summary,
+          source: cached.source,
+          ...(cached.usedBackend ? { usedBackend: cached.usedBackend } : {}),
+        }
       }
     }
 
@@ -159,7 +222,7 @@ export class ProblemSummarizer {
             source: 'ai',
             usedBackend: completion.backendLabel,
           }
-          this.cache.set(problem.key, result)
+          this.setCacheEntry(problem.key, result)
           problem.statementSummary = result.summary
           problem.summarySource = 'ai'
           return result
@@ -177,7 +240,7 @@ export class ProblemSummarizer {
       summary: fallback,
       source: 'fallback',
     }
-    this.cache.set(problem.key, result)
+    this.setCacheEntry(problem.key, result)
     problem.statementSummary = result.summary
     problem.summarySource = 'fallback'
     return result

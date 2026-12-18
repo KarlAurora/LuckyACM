@@ -360,6 +360,53 @@ export interface PluginLogger {
   error(message: string, err?: unknown): void
 }
 
+export interface PersistedSummaryEntry {
+  summary: string
+  source: 'ai' | 'fallback'
+  usedBackend?: string
+  updatedAtMs: number
+}
+
+export interface StateMeta {
+  schemaVersion: number
+  pluginVersion: string
+  updatedAtMs: number
+}
+
+export interface AcmStateSnapshot {
+  format: 'lucky-acm-state-backup'
+  schemaVersion: number
+  pluginVersion: string
+  exportedAtMs: number
+  reason?: string
+  groups: Record<string, GroupAcmSettings>
+  dailyHistory: Record<string, DailyProblemRecord[]>
+  randomHistory: Record<string, RandomPickRecord[]>
+  judgeSessions: Record<string, ActiveJudgeSession>
+  summaryCache: Record<string, PersistedSummaryEntry>
+}
+
+export interface StateBackupInfo {
+  fileName: string
+  createdAtMs: number
+  sizeBytes: number
+  reason?: string
+  pluginVersion?: string
+  groupCount: number
+  judgeSessionCount: number
+}
+
+export interface StateImportResult {
+  mode: 'merge' | 'replace'
+  groupsImported: number
+  dailyHistoryGroups: number
+  randomHistoryGroups: number
+  judgeSessionsImported: number
+  summariesImported: number
+  preImportBackupFile?: string
+}
+
 export interface AcmContext extends Context {
   ai?: LLBotAiProvider
+  baseUrl?: string
 }

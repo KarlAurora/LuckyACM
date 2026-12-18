@@ -1,7 +1,8 @@
+import { fileURLToPath } from 'node:url'
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import { registerAcmCommands } from './commands.js'
 import { Config, normalizeConfig, type PluginConfig } from './config.js'
-import { LuckyAcmService, type LuckyAcmServiceOptions } from './service.js'
+import { LuckyAcmService, PLUGIN_VERSION, type LuckyAcmServiceOptions } from './service.js'
 import type { AcmContext } from './types.js'
 import { formatErrorMessage } from './utils/text.js'
 import { registerWebUIApi } from './webui-api.js'
@@ -9,7 +10,7 @@ import { registerWebUIApi } from './webui-api.js'
 export const name = 'acm'
 export const inject = ['bots', 'commands', 'http', 'timer'] as const
 
-export { Config, normalizeConfig }
+export { Config, normalizeConfig, PLUGIN_VERSION }
 export type { PluginConfig }
 export { LuckyAcmService } from './service.js'
 export { ContestTrackerService } from './contests/service.js'
@@ -23,14 +24,24 @@ export { generateDailyProblemWithAi, recommendProblemByNaturalLanguage } from '.
 export { ProblemSummarizer, buildStructuredFallbackSummary } from './ai/problem-summarizer.js'
 export { judgeSolutionApproach, generateProgressiveHint } from './ai/solution-judge.js'
 export { AcmScheduler } from './scheduler.js'
-export { AcmStateStore } from './state/store.js'
+export { AcmStateStore, STATE_SCHEMA_VERSION } from './state/store.js'
 export { createWebUIApiHandler, WEBUI_API_PREFIX } from './webui-api.js'
 export type * from './types.js'
+
+function resolveBaseUrlDir(ctx: Context): string | null {
+  const baseUrl = (ctx as AcmContext).baseUrl
+  if (typeof baseUrl !== 'string' || !baseUrl.startsWith('file://')) return null
+  try {
+    return fileURLToPath(baseUrl).replace(/[\\/]+$/, '')
+  } catch {
+    return null
+  }
+}
 
 /**
  * Cordis / LuckyLilliaBot entry point for LuckyACM.
  * Registers `ctx.acm`, group commands, minute-level scheduler, dynamic `ctx.ai` / `ctx.storage` /
- * `ctx.webuiServer` bindings, and live config hot-reload.
+ * `ctx.webuiServer` bindings, live config hot-reload, and graceful persistence flush on dispose.
  */
 export function apply(
   ctx: Context,
@@ -39,22 +50,32 @@ export function apply(
 ): LuckyAcmService {
   const service = new LuckyAcmService(ctx, rawConfig, options)
 
-  // Initialize persistent storage: LLBot 9.x attaches `ctx.storage` directly on `ctx`
-  // (not as a Cordis `provide('storage')` service), so check it directly first.
-  const initStorage = (storage: Context['storage']) => {
-    void storage
-      .dir('global')
-      .then((dir) => service.attachStorageDir(dir))
-      .catch((err) => {
-        service.logger.warn(`初始化持久化目录失败：${formatErrorMessage(err)}`)
-      })
-  }
-  if (ctx.storage && typeof ctx.storage.dir === 'function') {
-    initStorage(ctx.storage)
+  // Resolve persistent storage deterministically BEFORE starting the scheduler:
+  // 1) explicit options.dataDir (tests / overrides)
+  // 2) LLBot 9.x direct `ctx.storage.dir('global')`
+  // 3) LLBot `ctx.baseUrl` (file://.../plugin-data/<pkg>/shared/ set before apply() runs)
+  // 4) fallback Cordis `ctx.inject(['storage'])`
+  let storageDirPromise: Promise<string | null> | undefined
+  if (options.dataDir) {
+    storageDirPromise = Promise.resolve(options.dataDir)
+  } else if (ctx.storage && typeof ctx.storage.dir === 'function') {
+    storageDirPromise = ctx.storage.dir('global').catch((err) => {
+      service.logger.warn(`获取 ctx.storage 目录失败：${formatErrorMessage(err)}`)
+      return resolveBaseUrlDir(ctx)
+    })
   } else {
+    const baseDir = resolveBaseUrlDir(ctx)
+    if (baseDir) {
+      storageDirPromise = Promise.resolve(baseDir)
+    }
     ctx.inject(['storage'], (subCtx) => {
       if (subCtx.storage && typeof subCtx.storage.dir === 'function') {
-        initStorage(subCtx.storage)
+        void subCtx.storage
+          .dir('global')
+          .then((dir) => service.attachStorageDir(dir))
+          .catch((err) => {
+            service.logger.warn(`初始化持久化目录失败：${formatErrorMessage(err)}`)
+          })
       }
     })
   }
@@ -74,9 +95,9 @@ export function apply(
   // Register commands & optional @Bot NL config listener
   let commandHandle = registerAcmCommands(ctx, service)
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     commandHandle.dispose()
-    service.stopScheduler()
+    await service.dispose()
   })
 
   ctx.on('internal/update', (nextConfig: Partial<PluginConfig>) => {
@@ -96,9 +117,9 @@ export function apply(
     })
   })
 
-  void service.initialize()
+  void service.initialize(storageDirPromise)
   service.logger.info(
-    `LuckyACM 已启动（指令前缀: ${service.config.commandName}, 时区: ${service.config.timezone}）`,
+    `LuckyACM v${service.pluginVersion} 已启动（指令前缀: ${service.config.commandName}, 时区: ${service.config.timezone}）`,
   )
 
   return service

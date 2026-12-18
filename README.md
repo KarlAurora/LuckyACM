@@ -54,18 +54,39 @@ npm test
 npm run build
 ```
 
-### 安装到 LuckyLilliaBot
+### 安装与无损更新（保留群聊状态与全部配置）
 
-1. **一键本地部署**（推荐开发调试）：
-   ```bash
-   npm run deploy:local
-   # 或指定 LLBot 目录：
-   npm run deploy:local -- --llbot D:\LuckyLillia\bin\llbot
-   ```
-2. **标准 `.tgz` 打包**（供 WebUI -> 插件 -> 本地安装上传）：
+所有群聊配置（比赛提醒开关/时间、每日一题参数、绑定外榜）、当日固定的每日一题与历史、随机推题历史、当前讨论选题会话与 AI 题意摘要缓存均持久化在 LLBot 的独立数据目录 `<LLBot>/data/instances/<instance>/plugin-data/luckylillia-plugin-acm/shared/` 下；插件全局设置由 LLBot 保存在 `<LLBot>/data/instances/<instance>/plugins.json` 中，与代码目录 `<LLBot>/data/plugins/luckylillia-plugin-acm/` 完全隔离。
+
+> **重要提示**：更新时请**不要**取消勾选保留配置去卸载重装，直接按以下任一方式无损更新即可保留全部配置与群聊状态。
+
+1. **WebUI「本地安装」直接覆盖更新（最简单）**：
    ```bash
    npm run pack:plugin
    ```
+   将生成的 `.tgz` 直接上传到 LuckyLilliaBot WebUI -> **插件** -> **本地安装**，LLBot 会自动完成校验、原子替换并热重载，原 `plugins.json` 配置与群聊持久化状态 100% 保留。
+
+2. **一键本地无损部署 / 回滚**（开发调试推荐）：
+   ```bash
+   npm run deploy:local
+   # 指定 LLBot 目录 / 预检 / 回滚上一版本：
+   node scripts/deploy-local-llbot.mjs --llbot D:\LuckyLillia\bin\llbot
+   node scripts/deploy-local-llbot.mjs --dry-run
+   npm run deploy:local:rollback
+   ```
+   部署脚本会先在 `<LLBot>/data/temp/` 完整暂存与校验，并自动备份 `plugin-data` 与 `plugins.json` 快照，再执行原子切换（失败自动回滚）。
+
+3. **一键远程 SSH 无损更新 / 回滚**（生产服务器推荐）：
+   复制 `.llbot-remote.example.json` 为 `.llbot-remote.json`（已被 `.gitignore` 忽略），填写服务器与远程 LLBot 路径后即可运行：
+   ```bash
+   npm run update:remote:dry-run        # 预检远程状态与配置（不修改文件）
+   npm run update:remote                # 自动测试、打包、远程备份快照、原子替换并核验无丢失
+   npm run update:remote:rollback       # 如有异常，一键回滚远程上一版本插件包
+   ```
+   更新完成后在 LLBot WebUI 插件列表点击 **「重载」** 即可热生效（卸载旧实例前会自动把全部内存状态安全落盘，新实例启动时优先加载完持久化数据后再启动定时调度）。
+
+4. **WebUI 状态快照备份与恢复**：
+   可在控制台 **「状态备份与持久化」** 标签页查看持久化目录挂载状态、一键创建本地快照、导出 JSON 备份文件，或以 **合并 / 覆盖** 模式恢复历史快照（版本升级与覆盖导入前也会自动生成回滚快照）。
 
 ## License
 

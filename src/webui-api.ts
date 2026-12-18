@@ -300,6 +300,42 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
       return ok(res)
     },
 
+    'GET /state/export': () => ok({ snapshot: service.store.exportSnapshot('webui-export') }),
+
+    'POST /state/import': async (request) => {
+      const body = await readJsonBody<{ snapshot?: unknown; mode?: 'merge' | 'replace' }>(request)
+      if (!body.isOk) return body.response
+      const snapshot = body.value.snapshot ?? body.value
+      const mode = body.value.mode === 'replace' ? 'replace' : 'merge'
+      const result = await service.importStateSnapshot(snapshot, { mode })
+      return ok(result)
+    },
+
+    'GET /state/backups': async () => {
+      const backups = await service.store.listBackups()
+      return ok({ backups, persistence: service.store.getPersistenceInfo() })
+    },
+
+    'POST /state/backups/create': async (request) => {
+      const body = await readJsonBody<{ reason?: string }>(request)
+      if (!body.isOk) return body.response
+      const reason = typeof body.value.reason === 'string' && body.value.reason.trim()
+        ? body.value.reason.trim()
+        : 'manual'
+      const backup = await service.createStateBackup(reason)
+      return ok({ backup })
+    },
+
+    'POST /state/backups/restore': async (request) => {
+      const body = await readJsonBody<{ fileName?: string; mode?: 'merge' | 'replace' }>(request)
+      if (!body.isOk) return body.response
+      const fileName = String(body.value.fileName ?? '').trim()
+      if (!fileName) return fail('请提供要恢复的快照文件名 fileName', 400)
+      const mode = body.value.mode === 'replace' ? 'replace' : 'merge'
+      const result = await service.restoreStateBackup(fileName, { mode })
+      return ok(result)
+    },
+
     'GET /logs': () => ok({ logs: service.store.getLogs() }),
 
     'POST /logs/clear': () => {
@@ -318,6 +354,7 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
         return fail(`未知接口路径：${method} ${subPath}`, 404)
       }
       try {
+        await service.waitUntilReady()
         return await handler(request, url)
       } catch (err) {
         service.logger.error(`WebUI API 错误 (${method} ${subPath})`, err)

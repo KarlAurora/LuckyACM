@@ -18,6 +18,7 @@ const TABS = [
   { id: 'scoreboard', label: 'ICPC/CCPC 实时外榜' },
   { id: 'daily', label: '每日一题与随机推题' },
   { id: 'judge', label: 'AI 做法判定与日志' },
+  { id: 'backup', label: '状态备份与持久化' },
 ]
 
 const PLATFORM_OPTIONS = [
@@ -1274,6 +1275,272 @@ function JudgeAndLogsTab() {
   )
 }
 
+function StateBackupTab({ status, onRestored }) {
+  const ctx = usePluginContext()
+  const [backups, setBackups] = useState([])
+  const [persistence, setPersistence] = useState(status?.persistence || null)
+  const [loading, setLoading] = useState(false)
+  const [importText, setImportText] = useState('')
+  const [importMode, setImportMode] = useState('merge')
+  const [resultMsg, setResultMsg] = useState('')
+
+  const loadBackups = useCallback(async () => {
+    try {
+      const res = await ctx.api(`${API_BASE}/state/backups`)
+      setBackups(Array.isArray(res?.backups) ? res.backups : [])
+      if (res?.persistence) setPersistence(res.persistence)
+    } catch (err) {
+      ctx.toast(`读取备份列表失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }, [ctx])
+
+  useEffect(() => {
+    void loadBackups()
+  }, [loadBackups])
+
+  const createBackup = async () => {
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/state/backups/create`, {
+        method: 'POST',
+        body: { reason: 'manual' },
+      })
+      ctx.toast(`已创建快照：${res?.backup?.fileName || '成功'}`)
+      await loadBackups()
+    } catch (err) {
+      ctx.toast(`创建快照失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const exportJson = async () => {
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/state/export`)
+      const snapshot = res?.snapshot
+      const content = JSON.stringify(snapshot, null, 2)
+      const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      a.href = url
+      a.download = `lucky-acm-state-${stamp}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      ctx.toast('已导出状态备份 JSON 文件')
+    } catch (err) {
+      ctx.toast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleFileChange = (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      setImportText(String(reader.result || ''))
+    }
+    reader.readAsText(file)
+  }
+
+  const runImport = async () => {
+    if (!importText.trim()) return
+    setLoading(true)
+    setResultMsg('')
+    try {
+      const parsed = JSON.parse(importText)
+      const res = await ctx.api(`${API_BASE}/state/import`, {
+        method: 'POST',
+        body: { snapshot: parsed, mode: importMode },
+      })
+      const summary = `导入完成（${res.mode === 'replace' ? '覆盖' : '合并'}）：群配置 ${res.groupsImported} 个、每日一题 ${res.dailyHistoryGroups} 群、随机推题 ${res.randomHistoryGroups} 群、选题会话 ${res.judgeSessionsImported} 个${res.preImportBackupFile ? `（导入前已自动备份：${res.preImportBackupFile}）` : ''}`
+      setResultMsg(summary)
+      ctx.toast('状态快照导入成功')
+      await loadBackups()
+      onRestored?.()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setResultMsg(`导入失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const restoreBackupFile = async (fileName, mode) => {
+    setLoading(true)
+    setResultMsg('')
+    try {
+      const res = await ctx.api(`${API_BASE}/state/backups/restore`, {
+        method: 'POST',
+        body: { fileName, mode },
+      })
+      const summary = `已从 ${fileName} 恢复（${mode === 'replace' ? '覆盖' : '合并'}）：群配置 ${res.groupsImported} 个、选题会话 ${res.judgeSessionsImported} 个`
+      setResultMsg(summary)
+      ctx.toast('本地快照恢复成功')
+      await loadBackups()
+      onRestored?.()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setResultMsg(`恢复失败：${msg}`)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const isPersistent = Boolean(persistence?.isPersistent ?? status?.persistence?.isPersistent)
+  const dataDir = persistence?.dataDir || status?.dataDir || ''
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 14 } },
+    h(
+      'div',
+      { style: STYLES.card },
+      h(
+        'div',
+        { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 } },
+        h('div', { style: { fontWeight: 600, fontSize: 14 } }, '💾 持久化存储与无损更新状态'),
+        h(
+          Pill,
+          { tone: isPersistent ? 'green' : 'red' },
+          isPersistent ? '持久化正常（更新/重载保留数据）' : '警告：仅内存模式',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'text-theme-muted', style: { fontSize: 12, lineHeight: 1.6 } },
+        dataDir
+          ? `数据目录：${dataDir}`
+          : '未检测到数据目录，当前数据仅保存在内存中。请确认使用 LuckyLilliaBot 9.x 并通过重载或本地安装更新插件。',
+      ),
+      h(
+        'div',
+        { className: 'text-theme-muted', style: { fontSize: 12, lineHeight: 1.6 } },
+        '安全更新提示：更新插件时请直接上传新版本 .tgz「本地安装」覆盖，或使用 npm run update:remote / deploy:local 后点击「重载」，切勿勾选清空配置卸载重装。所有群配置、每日一题、随机推题、当前选题会话与 AI 题意摘要缓存均会自动落盘保留。',
+      ),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h(
+          'button',
+          { type: 'button', className: 'btn-primary', disabled: loading || !isPersistent, onClick: createBackup },
+          '立即创建本地快照',
+        ),
+        h(
+          'button',
+          { type: 'button', className: 'btn-glass', disabled: loading, onClick: exportJson },
+          '导出 JSON 备份文件',
+        ),
+        h(
+          'button',
+          { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void loadBackups() },
+          '刷新快照列表',
+        ),
+      ),
+      resultMsg ? h(StatusNotice, null, resultMsg) : null,
+    ),
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, `📦 自动与手动本地快照（共 ${backups.length} 份）`),
+      backups.length === 0
+        ? h('div', { className: 'text-theme-muted', style: { fontSize: 13 } }, '暂无本地快照（版本升级、远程无损更新与导入覆盖前会自动生成）。')
+        : h(
+            'div',
+            { style: { display: 'grid', gap: 8 } },
+            backups.map((b) =>
+              h(
+                'div',
+                {
+                  key: b.fileName,
+                  style: {
+                    padding: 10,
+                    borderRadius: 10,
+                    border: '1px solid var(--border-color, rgba(148,163,184,0.22))',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  },
+                },
+                h(
+                  'div',
+                  null,
+                  h('div', { style: { fontWeight: 600, fontSize: 13 } }, b.fileName),
+                  h(
+                    'div',
+                    { className: 'text-theme-muted', style: { fontSize: 12 } },
+                    `${new Date(b.createdAtMs).toLocaleString()} · 群 ${b.groupCount} · 选题 ${b.judgeSessionCount} · ${(b.sizeBytes / 1024).toFixed(1)} KB${b.pluginVersion ? ` · v${b.pluginVersion}` : ''}`,
+                  ),
+                ),
+                h(
+                  'div',
+                  { style: STYLES.rowWrap },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn-glass',
+                      disabled: loading,
+                      onClick: () => void restoreBackupFile(b.fileName, 'merge'),
+                    },
+                    '合并恢复',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn-glass',
+                      disabled: loading,
+                      onClick: () => void restoreBackupFile(b.fileName, 'replace'),
+                    },
+                    '覆盖恢复',
+                  ),
+                ),
+              ),
+            ),
+          ),
+    ),
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '📥 导入状态备份 JSON'),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        h('input', { type: 'file', accept: '.json,application/json', onChange: handleFileChange }),
+        h(SelectInput, {
+          value: importMode,
+          onChange: (v) => setImportMode(v),
+          options: [
+            { value: 'merge', label: '合并导入（推荐，保留其他群现有状态）' },
+            { value: 'replace', label: '覆盖导入（自动先保存回滚快照）' },
+          ],
+        }),
+        h(
+          'button',
+          { type: 'button', className: 'btn-primary', disabled: loading || !importText.trim(), onClick: runImport },
+          '执行导入',
+        ),
+      ),
+      h('textarea', {
+        style: STYLES.textarea,
+        placeholder: '选择上方备份文件或直接粘贴导出的 LuckyACM 状态 JSON…',
+        value: importText,
+        onChange: (e) => setImportText(e.target.value),
+      }),
+    ),
+  )
+}
+
 function LuckyAcmConsolePage() {
   const { status, error, refresh } = useAcmStatus(POLL_STATUS_MS)
   const [activeTab, setActiveTab] = useState('groups')
@@ -1291,7 +1558,11 @@ function LuckyAcmConsolePage() {
         h(
           'div',
           null,
-          h('div', { style: { fontSize: 18, fontWeight: 700 } }, '🏆 LuckyACM · ACM 竞赛助手控制台'),
+          h(
+            'div',
+            { style: { fontSize: 18, fontWeight: 700 } },
+            `🏆 LuckyACM · ACM 竞赛助手控制台${status?.pluginVersion ? ` v${status.pluginVersion}` : ''}`,
+          ),
           h(
             'div',
             { className: 'text-theme-muted', style: { fontSize: 12, marginTop: 4 } },
@@ -1301,6 +1572,11 @@ function LuckyAcmConsolePage() {
         h(
           'div',
           { style: STYLES.rowWrap },
+          h(
+            Pill,
+            { tone: status?.persistence?.isPersistent ? 'green' : 'red' },
+            status?.persistence?.isPersistent ? '持久化已挂载' : '仅内存模式',
+          ),
           h(Pill, { tone: status?.ai?.isReady ? 'green' : 'amber' }, status?.ai?.isReady ? 'AI 已就绪' : '未接通 AI'),
           h(HashLink, { page: 'settings', className: 'btn-glass' }, '插件设置'),
         ),
@@ -1355,6 +1631,7 @@ function LuckyAcmConsolePage() {
     activeTab === 'scoreboard' ? h(ScoreboardTab) : null,
     activeTab === 'daily' ? h(DailyTab) : null,
     activeTab === 'judge' ? h(JudgeAndLogsTab) : null,
+    activeTab === 'backup' ? h(StateBackupTab, { status, onRestored: () => void refresh() }) : null,
   )
 }
 

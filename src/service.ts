@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { Service, type Bot, type Context } from '@luckylillia-dev/plugin-sdk'
 import { AcmAiClient } from './ai/client.js'
 import { parseNaturalLanguageConfig } from './ai/config-parser.js'
@@ -30,6 +31,8 @@ import type {
   RandomPickRequest,
   ScoreboardQueryOptions,
   ScoreboardQueryResult,
+  StateBackupInfo,
+  StateImportResult,
 } from './types.js'
 import { AcmHttpClient } from './utils/http.js'
 import { asPlainMessage, formatErrorMessage, truncateText } from './utils/text.js'
@@ -38,8 +41,22 @@ import { getZonedDateParts } from './utils/time.js'
 const SCHEDULER_INTERVAL_MS = 60_000
 const BOT_STATUS_ONLINE = 1
 
+function readPluginVersion(): string {
+  try {
+    const pkgUrl = new URL('../package.json', import.meta.url)
+    const pkg = JSON.parse(readFileSync(pkgUrl, 'utf8')) as { version?: unknown }
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+  } catch {
+    // Fallback when bundled without sibling package.json
+  }
+  return '0.1.0'
+}
+
+export const PLUGIN_VERSION = readPluginVersion()
+
 export interface LuckyAcmServiceOptions {
   dataDir?: string
+  pluginVersion?: string
   rng?: () => number
 }
 
@@ -63,8 +80,11 @@ export class LuckyAcmService extends Service {
   readonly summarizer: ProblemSummarizer
   readonly daily: DailyProblemEngine
   readonly scheduler: AcmScheduler
+  readonly pluginVersion: string
   private disposeTimer: (() => void) | null = null
   private startedAtMs = Date.now()
+  private readyPromise: Promise<void> = Promise.resolve()
+  private isDisposed = false
 
   constructor(
     ctx: Context,
@@ -73,9 +93,10 @@ export class LuckyAcmService extends Service {
   ) {
     super(ctx, 'acm')
     this._config = normalizeConfig(rawConfig)
+    this.pluginVersion = options.pluginVersion ?? PLUGIN_VERSION
 
     const baseLogger = ctx.logger('acm')
-    this.store = new AcmStateStore(() => this._config)
+    this.store = new AcmStateStore(() => this._config, undefined, this.pluginVersion)
 
     this.logger = {
       debug: (msg: string) => {
@@ -111,6 +132,9 @@ export class LuckyAcmService extends Service {
     )
     this.ai = new AcmAiClient(this.httpClient, () => this._config.ai, this.logger)
     this.summarizer = new ProblemSummarizer(this.ai, this.problems, this.logger)
+    this.summarizer.setPersistenceListener((key, entry) => {
+      void this.store.setSummaryCacheEntry(key, entry)
+    })
     this.daily = new DailyProblemEngine(this.problems, this.ai, this.summarizer, this.logger)
     this.scheduler = new AcmScheduler(
       () => this._config,
@@ -126,28 +150,113 @@ export class LuckyAcmService extends Service {
     return this._config
   }
 
-  /** Initializes persisted storage and starts the minute-level schedule loop. */
-  async initialize(): Promise<void> {
-    if (this.options.dataDir) {
-      this.store.setDataDir(this.options.dataDir)
-    }
-    await this.store.load()
-    this.startScheduler()
+  /** Waits for initial persistent storage loading to finish before mutating or serving state. */
+  waitUntilReady(): Promise<void> {
+    return this.readyPromise
   }
 
-  /** Attaches persistent storage directory from LLBot `ctx.storage` once available. */
+  /**
+   * Initializes persisted storage (awaiting `storageDirPromise` when provided) and starts
+   * the minute-level schedule loop only after persisted group state has been hydrated.
+   */
+  initialize(storageDirPromise?: Promise<string | null>): Promise<void> {
+    const task = (async () => {
+      let resolvedDir = this.options.dataDir ?? null
+      if (!resolvedDir && storageDirPromise) {
+        try {
+          resolvedDir = await storageDirPromise
+        } catch (err) {
+          this.logger.warn(`解析持久化目录失败：${formatErrorMessage(err)}`)
+        }
+      }
+
+      if (resolvedDir) {
+        this.store.setDataDir(resolvedDir)
+      }
+
+      await this.store.load()
+      this.summarizer.hydrateCache(this.store.getSummaryCacheEntries())
+
+      if (resolvedDir) {
+        this.logger.info(`已挂载持久化目录：${resolvedDir}`)
+      } else {
+        this.logger.warn('未检测到持久化目录，当前运行在纯内存模式（重启/重载后群聊状态将无法保留）')
+      }
+
+      if (!this.isDisposed) {
+        this.startScheduler()
+      }
+    })()
+
+    this.readyPromise = task
+    return task
+  }
+
+  /** Attaches persistent storage directory from LLBot `ctx.storage` if resolved after startup. */
   async attachStorageDir(dir: string): Promise<void> {
     if (this.options.dataDir) return
+    if (this.store.getDataDir() === dir && this.store.getPersistenceInfo().hasLoadedFromDisk) {
+      return
+    }
     this.store.setDataDir(dir)
     await this.store.load()
+    this.summarizer.hydrateCache(this.store.getSummaryCacheEntries())
     this.logger.info(`已挂载持久化目录：${dir}`)
+  }
+
+  /** Gracefully stops timers and flushes all pending disk writes before plugin unload/reload. */
+  async dispose(): Promise<void> {
+    this.isDisposed = true
+    this.stopScheduler()
+    await this.readyPromise.catch(() => {})
+    await this.store.flush()
+    if (this.store.getDataDir()) {
+      this.logger.info('LuckyACM 持久化状态已安全落盘')
+    }
   }
 
   /** Hot-updates plugin configuration without dropping runtime state. */
   async updateConfig(nextRaw: Partial<PluginConfig>): Promise<void> {
+    await this.waitUntilReady()
     this._config = normalizeConfig(nextRaw)
     await this.store.syncSeedGroups()
     this.logger.info('LuckyACM 配置已热更新')
+  }
+
+  /** Restores a state snapshot and synchronizes in-memory caches (e.g. AI summaries). */
+  async importStateSnapshot(
+    raw: unknown,
+    options: { mode?: 'merge' | 'replace' } = {},
+  ): Promise<StateImportResult> {
+    await this.waitUntilReady()
+    const result = await this.store.importSnapshot(raw, options)
+    this.summarizer.clearCache()
+    this.summarizer.hydrateCache(this.store.getSummaryCacheEntries())
+    this.logger.info(
+      `已导入 LuckyACM 状态快照（模式: ${result.mode}，群配置 ${result.groupsImported} 个，选题会话 ${result.judgeSessionsImported} 个）`,
+    )
+    return result
+  }
+
+  /** Restores a saved backup file from `<dataDir>/backups/` and refreshes runtime caches. */
+  async restoreStateBackup(
+    fileName: string,
+    options: { mode?: 'merge' | 'replace' } = {},
+  ): Promise<StateImportResult> {
+    await this.waitUntilReady()
+    const result = await this.store.restoreBackup(fileName, options)
+    this.summarizer.clearCache()
+    this.summarizer.hydrateCache(this.store.getSummaryCacheEntries())
+    this.logger.info(`已从本地快照 ${fileName} 恢复 LuckyACM 状态（模式: ${result.mode}）`)
+    return result
+  }
+
+  /** Creates an on-demand state backup snapshot in `<dataDir>/backups/`. */
+  async createStateBackup(reason = 'manual'): Promise<StateBackupInfo> {
+    await this.waitUntilReady()
+    const info = await this.store.createBackup(reason)
+    this.logger.info(`已创建状态备份快照：${info.fileName}（${info.groupCount} 群）`)
+    return info
   }
 
   startScheduler(): void {
@@ -218,6 +327,7 @@ export class LuckyAcmService extends Service {
     groupId: string,
     patch: GroupConfigPatch,
   ): Promise<{ group: GroupAcmSettings; changes: string[] }> {
+    await this.waitUntilReady()
     return this.store.patchGroup(groupId, patch)
   }
 
@@ -232,6 +342,7 @@ export class LuckyAcmService extends Service {
     appliedChanges: string[]
     replyText: string
   }> {
+    await this.waitUntilReady()
     const currentGroup = this.store.getOrCreateGroup(groupId, meta)
     const parseResult = await parseNaturalLanguageConfig(this.ai, instruction, currentGroup)
 
@@ -287,6 +398,7 @@ export class LuckyAcmService extends Service {
     groupId: string,
     options: { platforms?: ContestPlatform[]; forceRefresh?: boolean; botSid?: string } = {},
   ): Promise<{ sent: boolean; count: number; message: string }> {
+    await this.waitUntilReady()
     const group = this.store.getOrCreateGroup(groupId, { botSid: options.botSid })
     const platforms = options.platforms?.length ? options.platforms : group.contestReminder.platforms
     const result = await this.contests.getTodayContests(platforms, {
@@ -316,7 +428,11 @@ export class LuckyAcmService extends Service {
       nowMs?: number
     } = {},
   ): Promise<{ record: DailyProblemRecord; message: string; sent: boolean; isCachedToday: boolean }> {
-    const group = this.store.getOrCreateGroup(groupId, { botSid: options.botSid })
+    await this.waitUntilReady()
+    const group = this.store.getOrCreateGroup(groupId, {
+      botSid: options.botSid,
+      persist: options.recordHistory !== false && groupId !== 'preview',
+    })
     const nowMs = options.nowMs ?? Date.now()
     const todayKey = getZonedDateParts(nowMs, this._config.timezone).dateKey
     const existingToday = this.store.getDailyProblemByDate(groupId, todayKey)
@@ -372,7 +488,11 @@ export class LuckyAcmService extends Service {
     request: RandomPickRequest,
     options: { push?: boolean; botSid?: string; nowMs?: number } = {},
   ): Promise<{ record: RandomPickRecord; message: string; sent: boolean }> {
-    const group = this.store.getOrCreateGroup(groupId, { botSid: options.botSid })
+    await this.waitUntilReady()
+    const group = this.store.getOrCreateGroup(groupId, {
+      botSid: options.botSid,
+      persist: groupId !== 'preview',
+    })
     const dailyHistory = this.store.getDailyHistory(groupId)
     const randomHistory = this.store.getRecentRandomPicks(groupId)
 
@@ -393,7 +513,7 @@ export class LuckyAcmService extends Service {
       nowMs: options.nowMs,
     })
 
-    this.store.recordRandomPick(groupId, record)
+    await this.store.recordRandomPick(groupId, record)
     const message = this.daily.formatRandomPickMessage(record)
 
     let sent = false
@@ -408,6 +528,7 @@ export class LuckyAcmService extends Service {
     groupId: string | undefined,
     options: ScoreboardQueryOptions = {},
   ): Promise<{ results: ScoreboardQueryResult[]; message: string }> {
+    await this.waitUntilReady()
     const group = groupId ? this.store.getGroup(groupId) : undefined
     const effectiveOptions: ScoreboardQueryOptions = {
       ...options,
@@ -429,6 +550,7 @@ export class LuckyAcmService extends Service {
     targetRef: string,
     selector: { userId: string; userName: string; botSid?: string },
   ): Promise<{ session: ActiveJudgeSession; cardText: string }> {
+    await this.waitUntilReady()
     this.store.getOrCreateGroup(groupId, { botSid: selector.botSid })
     const trimmed = targetRef.trim()
 
@@ -520,6 +642,7 @@ export class LuckyAcmService extends Service {
     submitter: { userId: string; userName: string; botSid?: string },
     options: { inlineProblemRef?: string } = {},
   ): Promise<{ session: ActiveJudgeSession; attempt: JudgeAttempt; replyText: string }> {
+    await this.waitUntilReady()
     let session = this.store.getJudgeSession(groupId)
     if (options.inlineProblemRef?.trim()) {
       const selected = await this.selectProblemForGroup(groupId, options.inlineProblemRef, submitter)
@@ -553,6 +676,7 @@ export class LuckyAcmService extends Service {
 
   /** Generates a progressive hint (level 1..3) for the group's active problem. */
   async getHintForGroup(groupId: string, level: 1 | 2 | 3 = 1): Promise<string> {
+    await this.waitUntilReady()
     const session = this.store.getJudgeSession(groupId)
     if (!session) {
       throw new Error('本群尚未选定题目，请先发送「选题 <题号或链接>」。')
@@ -603,10 +727,12 @@ export class LuckyAcmService extends Service {
 
     return {
       enabled: this._config.enabled,
+      pluginVersion: this.pluginVersion,
       timezone: this._config.timezone,
       commandName: this._config.commandName,
       startedAtMs: this.startedAtMs,
       dataDir: this.store.getDataDir(),
+      persistence: this.store.getPersistenceInfo(),
       ai: this.ai.getStatus(),
       bots,
       groupCount: groups.length,

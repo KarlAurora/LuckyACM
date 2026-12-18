@@ -7,5 +7,7 @@ coverage/
 *.tsbuildinfo
 .env
 .env.*
+.llbot-local.json
+.llbot-remote.json
 .DS_Store
 Thumbs.db

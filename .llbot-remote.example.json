@@ -1,0 +1,5 @@
+{
+  "host": "user@your-llbot-server",
+  "llbotRoot": "C:\\LuckyLillia-Desktop-win-x64\\bin\\llbot",
+  "nodeExe": "C:\\LuckyLillia-Desktop-win-x64\\bin\\llbot\\node.exe"
+}

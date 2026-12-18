@@ -116,6 +116,7 @@ export function registerAcmCommands(
       .action(async ({ session }, sub) => {
         const text = typeof sub === 'string' ? stripSatoriMarkup(sub) : ''
         if (text === 'status' || text === '状态') {
+          await service.waitUntilReady()
           const group = service.store.getOrCreateGroup(getGroupKey(session), {
             botSid: session.bot.sid,
           })
@@ -137,6 +138,7 @@ export function registerAcmCommands(
       .option('platforms', '-p <platforms:string> 筛选平台，如 cf,at,nc,lg,xcpc')
       .option('fresh', '-f 强制刷新缓存')
       .action(async ({ session, options }, rawAction) => {
+        await service.waitUntilReady()
         const action = typeof rawAction === 'string' ? stripSatoriMarkup(rawAction) : ''
         const groupId = getGroupKey(session)
         const group = service.store.getOrCreateGroup(groupId, { botSid: session.bot.sid })
@@ -263,6 +265,7 @@ export function registerAcmCommands(
       .option('limit', '-n <limit:number> 最多返回队伍数量')
       .option('fresh', '-f 强制刷新实时榜单')
       .action(async ({ session, options }, rawKeyword) => {
+        await service.waitUntilReady()
         const keyword = typeof rawKeyword === 'string' ? stripSatoriMarkup(rawKeyword) : ''
         const groupId = getGroupKey(session)
         const group = service.store.getGroup(groupId)
@@ -293,6 +296,7 @@ export function registerAcmCommands(
       })
       .alias('绑定外榜', '外榜绑定')
       .action(async ({ session }, rawTarget) => {
+        await service.waitUntilReady()
         const target = typeof rawTarget === 'string' ? stripSatoriMarkup(rawTarget) : ''
         const groupId = getGroupKey(session)
 
@@ -358,6 +362,7 @@ export function registerAcmCommands(
       .option('oj', '--oj 首次生成或换题时从在线 OJ 题库随机搜题')
       .option('refresh', '-r 强制重新抽取并替换今日每日一题（管理员）')
       .action(async ({ session, options }, rawAction) => {
+        await service.waitUntilReady()
         const action = typeof rawAction === 'string' ? stripSatoriMarkup(rawAction) : ''
         const groupId = getGroupKey(session)
         const group = service.store.getOrCreateGroup(groupId, { botSid: session.bot.sid })
@@ -524,6 +529,7 @@ export function registerAcmCommands(
       })
       .alias('配置每日一题', '每日一题配置', 'acm配置', '配置acm')
       .action(async ({ session }, rawInstruction) => {
+        await service.waitUntilReady()
         const groupId = getGroupKey(session)
         let instruction = typeof rawInstruction === 'string' ? stripSatoriMarkup(rawInstruction) : ''
 
@@ -566,6 +572,7 @@ export function registerAcmCommands(
       })
       .alias('选题', '选择题目', '当前题目')
       .action(async ({ session }, rawTarget) => {
+        await service.waitUntilReady()
         const target = typeof rawTarget === 'string' ? stripSatoriMarkup(rawTarget) : ''
         const groupId = getGroupKey(session)
 
@@ -679,12 +686,14 @@ export function registerAcmCommands(
       .command(`${prefix}.status`, '查看本群 LuckyACM 配置与运行状态')
       .alias('acm状态')
       .action(async ({ session }) => {
+        await service.waitUntilReady()
         const group = service.store.getOrCreateGroup(getGroupKey(session), {
           botSid: session.bot.sid,
         })
         const aiStatus = service.ai.getStatus()
+        const persist = service.store.getPersistenceInfo()
         return asPlainMessage(
-          `${service.formatGroupConfigSummary(group)}\n🤖 AI 后端：${aiStatus.activeBackendLabel}`,
+          `${service.formatGroupConfigSummary(group)}\n🤖 AI 后端：${aiStatus.activeBackendLabel}\n💾 持久化：${persist.isPersistent ? '已挂载（重载/更新保留状态）' : '仅内存模式（未挂载数据目录）'}`,
         )
       }),
   )

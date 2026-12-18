@@ -1,6 +1,6 @@
 {
   "name": "luckylillia-plugin-acm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "ACM/ICPC/CCPC 竞赛日程提醒、实时外榜查榜、每日一题推送（OJ题库/AI出题与群聊AI配置）及 AI 做法判定的 LuckyLilliaBot 插件",
   "author": "KarlAurora",
   "license": "MIT",
@@ -50,6 +50,10 @@
     "test": "vitest run",
     "prepack": "npm run build",
     "deploy:local": "node scripts/deploy-local-llbot.mjs",
+    "deploy:local:rollback": "node scripts/deploy-local-llbot.mjs --rollback",
+    "update:remote": "node scripts/update-remote-llbot.mjs",
+    "update:remote:dry-run": "node scripts/update-remote-llbot.mjs --dry-run",
+    "update:remote:rollback": "node scripts/update-remote-llbot.mjs --rollback",
     "pack:plugin": "node scripts/pack-plugin.mjs"
   },
   "peerDependencies": {
