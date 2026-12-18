@@ -285,6 +285,7 @@ export class DailyProblemEngine {
       extraExcludeKeys?: string[]
       extraExcludeLabels?: string[]
       useAiSummary?: boolean
+      hideTags?: boolean
       maxStatementChars?: number
       timeZone?: string
       nowMs?: number
@@ -294,6 +295,7 @@ export class DailyProblemEngine {
     const dateKey = getZonedDateParts(nowMs, options.timeZone ?? 'Asia/Shanghai').dateKey
     const mode = options.modeOverride ?? dailyConfig.mode
     const useAiSummary = options.useAiSummary ?? true
+    const hideTags = options.hideTags ?? dailyConfig.hideTags ?? false
 
     if (mode === 'ai-generate') {
       const generated = await generateDailyProblemWithAi(
@@ -304,6 +306,7 @@ export class DailyProblemEngine {
         {
           summarizer: this.summarizer,
           useAiSummary,
+          hideTags,
           maxStatementChars: options.maxStatementChars,
           excludeLabels: options.extraExcludeLabels,
           logger: this.logger,
@@ -444,9 +447,10 @@ export class DailyProblemEngine {
   formatDailyProblemMessage(
     record: DailyProblemRecord,
     dailyConfig?: GroupDailyProblemConfig,
-    options: { isCachedToday?: boolean } = {},
+    options: { isCachedToday?: boolean; hideTags?: boolean } = {},
   ): string {
     const p = record.problem
+    const hideTags = options.hideTags ?? dailyConfig?.hideTags ?? false
     const modeBadge =
       record.mode === 'ai-generate'
         ? `🤖 AI 定制出题${record.verified ? '（已核验原题）' : ''}`
@@ -465,10 +469,12 @@ export class DailyProblemEngine {
     if (p.solvedCount) metaParts.push(`通过人数：${p.solvedCount}`)
     if (metaParts.length > 0) lines.push(metaParts.join(' | '))
 
-    if (p.tags.length > 0) {
-      lines.push(`标签：${p.tags.slice(0, 8).join('、')}`)
-    } else if (dailyConfig?.tags.length && record.mode === 'oj-search') {
-      lines.push(`筛选标签：${dailyConfig.tags.join('、')}`)
+    if (!hideTags) {
+      if (p.tags.length > 0) {
+        lines.push(`标签：${p.tags.slice(0, 8).join('、')}`)
+      } else if (dailyConfig?.tags.length && record.mode === 'oj-search') {
+        lines.push(`筛选标签：${dailyConfig.tags.join('、')}`)
+      }
     }
 
     if (record.aiReason) {

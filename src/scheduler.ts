@@ -229,6 +229,7 @@ export class AcmScheduler {
     if (dp.lastPushedDate === dateKey) return
 
     const cfg = this.getConfig()
+    const hideTags = dp.hideTags ?? cfg.dailyProblem.hideTags
     try {
       let record: DailyProblemRecord
       let isNewlyGenerated = false
@@ -245,6 +246,7 @@ export class AcmScheduler {
           const history = this.store.getDailyHistory(group.groupId)
           record = await this.dailyEngine.generateForGroup(dp, history, {
             useAiSummary: cfg.dailyProblem.useAiProblemSummary,
+            hideTags,
             maxStatementChars: cfg.judge.maxStatementChars,
             timeZone: cfg.timezone,
             nowMs,
@@ -253,7 +255,7 @@ export class AcmScheduler {
         }
       }
 
-      const message = this.dailyEngine.formatDailyProblemMessage(record, dp)
+      const message = this.dailyEngine.formatDailyProblemMessage(record, dp, { hideTags })
       const sent = await this.deliverer.sendGroupMessage(group.groupId, message, group.botSid)
       if (sent) {
         if (isNewlyGenerated) {

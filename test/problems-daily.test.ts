@@ -218,6 +218,92 @@ describe('Problem references, tags, OJ bank search, and DailyProblemEngine', () 
     expect(daily.formatDailyProblemMessage(aiRecord)).toContain('AI 定制出题（已核验原题）')
   })
 
+  it('hides both problem tags and filter tags in daily messages when hideTags is enabled, and instructs AI not to spoil tags', async () => {
+    let capturedAiUserPrompt = ''
+    const { ctx } = createMockContext({
+      httpRules: [
+        { match: 'codeforces.com/api/problemset.problems', handler: () => createJsonResponse(SAMPLE_CF_PROBLEMSET) },
+      ],
+      aiChat: async (messages) => {
+        capturedAiUserPrompt = Array.isArray(messages) ? messages[messages.length - 1]?.content ?? '' : ''
+        return {
+          text: JSON.stringify({
+            platform: 'codeforces',
+            problemId: 'CF1842D',
+            title: 'Tenzing and His Animal Friends',
+            url: 'https://codeforces.com/problemset/problem/1842/D',
+            rating: 1900,
+            tags: ['graphs', 'shortest paths'],
+            reason: '一道思维与构造结合的经典好题，很适合区域赛训练。',
+            summary: '给定带权限制图，最大化总玩耍时长。',
+          }),
+          ai: 'agy-cli',
+          model: 'gemini-2.5-pro',
+        }
+      },
+    })
+
+    const cfg = normalizeConfig()
+    const http = new AcmHttpClient(ctx.http, () => cfg.http)
+    const problemSvc = new OjProblemService(http, () => cfg, undefined, () => 0.1)
+    const aiClient = new AcmAiClient(http, () => cfg.ai)
+    aiClient.attachAiProvider((ctx as any).ai)
+    const summarizer = new ProblemSummarizer(aiClient, problemSvc)
+    const daily = new DailyProblemEngine(problemSvc, aiClient, summarizer)
+
+    const baseGroupDaily = {
+      enabled: true,
+      pushTime: '09:00',
+      mode: 'oj-search' as const,
+      source: 'codeforces' as const,
+      tags: ['图论'],
+      tagMatchMode: 'any' as const,
+      ratingMin: 1500,
+      ratingMax: 2000,
+      luoguDifficultyMin: 3,
+      luoguDifficultyMax: 5,
+      aiRequirement: '一道经典好题',
+      includeBrief: false,
+    }
+
+    const ojRecord = await daily.generateForGroup(baseGroupDaily, [], {
+      nowMs: Date.parse('2026-12-18T09:00:00+08:00'),
+    })
+
+    // Default shows problem tags
+    const visibleMsg = daily.formatDailyProblemMessage(ojRecord, baseGroupDaily)
+    expect(visibleMsg).toContain('标签：')
+    expect(visibleMsg).toContain('graphs')
+
+    // Hiding via options.hideTags omits problem tags
+    const hiddenByOption = daily.formatDailyProblemMessage(ojRecord, baseGroupDaily, { hideTags: true })
+    expect(hiddenByOption).not.toContain('标签：')
+    expect(hiddenByOption).not.toContain('筛选标签：')
+    expect(hiddenByOption).not.toContain('shortest paths')
+    expect(hiddenByOption).toContain('CF1842D')
+
+    // Hiding via dailyConfig.hideTags also omits fallback filter tags when problem.tags is empty
+    const emptyTagRecord = {
+      ...ojRecord,
+      problem: { ...ojRecord.problem, tags: [] },
+    }
+    expect(daily.formatDailyProblemMessage(emptyTagRecord, baseGroupDaily)).toContain('筛选标签：图论')
+    const hiddenFallback = daily.formatDailyProblemMessage(emptyTagRecord, {
+      ...baseGroupDaily,
+      hideTags: true,
+    })
+    expect(hiddenFallback).not.toContain('筛选标签：')
+    expect(hiddenFallback).not.toContain('标签：')
+
+    // AI generation receives anti-tag-spoiler guidance when hideTags is true
+    await daily.generateForGroup(
+      { ...baseGroupDaily, mode: 'ai-generate' },
+      [],
+      { hideTags: true, nowMs: Date.parse('2026-12-18T09:00:00+08:00') },
+    )
+    expect(capturedAiUserPrompt).toContain('隐藏题目标签')
+  })
+
   it('auto-routes random pick between OJ tag search and AI natural-language search and preserves constraints in fallback', async () => {
     expect(isKnownAlgorithmTag('动态规划')).toBe(true)
     expect(isKnownAlgorithmTag('反悔贪心')).toBe(false)

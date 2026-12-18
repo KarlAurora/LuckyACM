@@ -87,6 +87,7 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
           defaultLuoguDifficultyMax: 5,
           defaultAiRequirement: 'DP',
           defaultIncludeBrief: false,
+          hideTags: false,
           useAiProblemSummary: true,
           historyLimit: 50,
         },
@@ -278,6 +279,7 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     const validatedConfig = acmPlugin.Config({})
     expect(validatedConfig.enabled).toBe(true)
     expect(validatedConfig.timezone).toBe('Asia/Shanghai')
+    expect(validatedConfig.dailyProblem.hideTags).toBe(false)
     expect(validatedConfig.ai.timeoutMs).toBe(120_000)
 
     const fork = root.plugin(acmPlugin as any, validatedConfig)
@@ -451,6 +453,134 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     expect(randApiJson.success).toBe(true)
     expect(randApiJson.data.record.mode).toBe('oj-tag')
 
+    harness.disposeAll()
+  })
+
+  it('applies global dailyProblem.hideTags live to existing groups & scheduler and supports per-group override via WebUI API', async () => {
+    const dataDir = makeTempDir()
+    const morningMs = Date.parse('2026-12-18T09:00:00+08:00')
+    const harness = createMockContext({
+      storageDir: dataDir,
+      httpRules: [
+        {
+          match: 'codeforces.com/api/problemset.problems',
+          handler: () =>
+            createJsonResponse({
+              status: 'OK',
+              result: {
+                problems: [
+                  { contestId: 1900, index: 'C', name: "Anji's Binary Tree", rating: 1500, tags: ['dp', 'trees'] },
+                ],
+                problemStatistics: [{ contestId: 1900, index: 'C', solvedCount: 15000 }],
+              },
+            }),
+        },
+      ],
+    })
+
+    const service = apply(harness.ctx, {}, { dataDir, rng: () => 0 })
+    await service.initialize()
+
+    await service.updateGroupConfig('group-hide', {
+      dailyProblem: {
+        enabled: true,
+        pushTime: '09:00',
+        mode: 'oj-search',
+        source: 'codeforces',
+        tags: ['dp'],
+        includeBrief: false,
+      },
+    })
+
+    // 1. Default global setting shows tags
+    const before = await harness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
+    expect(before.returned).toContain('标签：dp、trees')
+
+    // 2. Enabling global hideTags immediately hides tags even for today's already-pinned problem & scheduler push
+    await service.updateConfig({
+      dailyProblem: {
+        ...service.config.dailyProblem,
+        hideTags: true,
+      },
+    })
+
+    const afterGlobalHide = await harness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
+    expect(afterGlobalHide.returned).toContain('CF1900C')
+    expect(afterGlobalHide.returned).not.toContain('标签：')
+    expect(afterGlobalHide.returned).not.toContain('trees')
+
+    const statusCmd = await harness.runCommand('每日一题', ['status'], {}, { groupId: 'group-hide' })
+    expect(statusCmd.returned).toContain('题目标签：隐藏（跟随全局）')
+
+    const tick = await service.scheduler.tick(morningMs)
+    expect(tick.dailyProblemsSent).toBe(1)
+    expect(harness.sentMessages[0].content).not.toContain('标签：')
+
+    // 3. WebUI API reports dailyHideTags and allows per-group override (show) & reset (inherit)
+    const webHandler = harness.webuiRoutes.get(WEBUI_API_PREFIX)!
+    const statusJson = (await (
+      await webHandler.fetch(new Request(`http://localhost${WEBUI_API_PREFIX}/status`))
+    ).json()) as any
+    expect(statusJson.data.dailyHideTags).toBe(true)
+
+    await webHandler.fetch(
+      new Request(`http://localhost${WEBUI_API_PREFIX}/groups/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groupId: 'group-hide',
+          patch: { dailyProblem: { hideTags: false } },
+        }),
+      }),
+    )
+
+    const overriddenShow = await harness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
+    expect(overriddenShow.returned).toContain('标签：dp、trees')
+
+    // Persist & reload from disk on a fresh context keeps per-group override intact
+    await service.store.flush()
+    const reloadedHarness = createMockContext({
+      storageDir: dataDir,
+      httpRules: [
+        {
+          match: 'codeforces.com/api/problemset.problems',
+          handler: () =>
+            createJsonResponse({
+              status: 'OK',
+              result: {
+                problems: [
+                  { contestId: 1900, index: 'C', name: "Anji's Binary Tree", rating: 1500, tags: ['dp', 'trees'] },
+                ],
+                problemStatistics: [{ contestId: 1900, index: 'C', solvedCount: 15000 }],
+              },
+            }),
+        },
+      ],
+    })
+    const reloaded = apply(
+      reloadedHarness.ctx,
+      { dailyProblem: { ...service.config.dailyProblem, hideTags: true } },
+      { dataDir, rng: () => 0 },
+    )
+    await reloaded.waitUntilReady()
+    expect(reloaded.store.getGroup('group-hide')?.dailyProblem.hideTags).toBe(false)
+
+    // Clearing override with null falls back to global hideTags = true
+    const reloadedWebHandler = reloadedHarness.webuiRoutes.get(WEBUI_API_PREFIX)!
+    await reloadedWebHandler.fetch(
+      new Request(`http://localhost${WEBUI_API_PREFIX}/groups/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groupId: 'group-hide',
+          patch: { dailyProblem: { hideTags: null } },
+        }),
+      }),
+    )
+    const backToHidden = await reloadedHarness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
+    expect(backToHidden.returned).not.toContain('标签：')
+
+    reloadedHarness.disposeAll()
     harness.disposeAll()
   })
 })

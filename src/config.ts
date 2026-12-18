@@ -50,6 +50,7 @@ export interface DailyProblemConfig {
   defaultLuoguDifficultyMax: number
   defaultAiRequirement: string
   defaultIncludeBrief: boolean
+  hideTags: boolean
   useAiProblemSummary: boolean
   historyLimit: number
 }
@@ -233,6 +234,9 @@ export const Config: Schema<PluginConfig> = Schema.object({
     defaultIncludeBrief: Schema.boolean()
       .default(true)
       .description('推送每日一题与随机推题时附带完整题意简述（含数据范围与时空限制）'),
+    hideTags: Schema.boolean()
+      .default(false)
+      .description('隐藏每日一题消息中的题目标签（避免做题前剧透算法分类；未单独配置的分群默认跟随此设置）'),
     useAiProblemSummary: Schema.boolean()
       .default(true)
       .description('优先使用 AI 总结并简述题意（确保题意完整且包含数据范围等关键约束；AI 不可用时自动回退结构化摘要）'),
@@ -451,6 +455,7 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
           ? dailyRaw.defaultAiRequirement.trim()
           : DEFAULT_AI_DAILY_REQUIREMENT,
       defaultIncludeBrief: dailyRaw.defaultIncludeBrief ?? true,
+      hideTags: dailyRaw.hideTags ?? false,
       useAiProblemSummary: dailyRaw.useAiProblemSummary ?? true,
       historyLimit: clampInt(dailyRaw.historyLimit, 120, 10, 500),
     },

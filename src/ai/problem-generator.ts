@@ -227,6 +227,7 @@ export async function generateDailyProblemWithAi(
   options: {
     summarizer?: ProblemSummarizer
     useAiSummary?: boolean
+    hideTags?: boolean
     maxStatementChars?: number
     excludeLabels?: string[]
     logger?: PluginLogger
@@ -248,6 +249,11 @@ export async function generateDailyProblemWithAi(
   userLines.push(
     `参考难度区间：CF/AtCoder ${dailyConfig.ratingMin}~${dailyConfig.ratingMax}，洛谷难度 ${dailyConfig.luoguDifficultyMin}~${dailyConfig.luoguDifficultyMax}`,
   )
+  if (options.hideTags) {
+    userLines.push(
+      '显示要求：当前已开启隐藏题目标签，请勿在 reason 或 summary 中点明具体算法分类或标签名称（如 DP、图论、最短路、线段树、贪心等），仅从题目背景、思维风格或训练层次描述推荐理由。',
+    )
+  }
   if (recentList.length > 0) {
     userLines.push(`近期已推送题目（请勿重复）：${[...new Set(recentList)].join('；')}`)
   }

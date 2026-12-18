@@ -25,6 +25,7 @@ import type {
   DailyProblemRecord,
   GroupAcmSettings,
   GroupConfigPatch,
+  GroupDailyProblemConfig,
   JudgeAttempt,
   OjProblem,
   PluginLogger,
@@ -327,6 +328,11 @@ export class LuckyAcmService extends Service {
     }
   }
 
+  /** Resolves whether daily problem messages for a group should hide problem tags. */
+  resolveDailyHideTags(dailyConfig?: GroupDailyProblemConfig): boolean {
+    return dailyConfig?.hideTags ?? this._config.dailyProblem.hideTags
+  }
+
   /**
    * Singleflight-coordinated daily problem generator shared between the minute scheduler and
    * interactive group commands so concurrent callers never pin conflicting problems on the same day.
@@ -348,6 +354,7 @@ export class LuckyAcmService extends Service {
       const history = this.store.getDailyHistory(group.groupId)
       const record = await this.daily.generateForGroup(group.dailyProblem, history, {
         useAiSummary: this._config.dailyProblem.useAiProblemSummary,
+        hideTags: this.resolveDailyHideTags(group.dailyProblem),
         maxStatementChars: this._config.judge.maxStatementChars,
         timeZone: this._config.timezone,
         nowMs,
@@ -494,6 +501,7 @@ export class LuckyAcmService extends Service {
           ? [`${existingToday.problem.problemId} (${existingToday.problem.title})`]
           : [],
         useAiSummary: this._config.dailyProblem.useAiProblemSummary,
+        hideTags: this.resolveDailyHideTags(group.dailyProblem),
         maxStatementChars: this._config.judge.maxStatementChars,
         timeZone: this._config.timezone,
         nowMs,
@@ -508,6 +516,7 @@ export class LuckyAcmService extends Service {
 
     const message = this.daily.formatDailyProblemMessage(record, group.dailyProblem, {
       isCachedToday,
+      hideTags: this.resolveDailyHideTags(group.dailyProblem),
     })
 
     let sent = false
@@ -769,10 +778,19 @@ export class LuckyAcmService extends Service {
     const cr = group.contestReminder
     const dp = group.dailyProblem
     const sb = group.scoreboard
+    const hideTags = this.resolveDailyHideTags(dp)
+    const tagDisplayNote =
+      dp.hideTags === undefined
+        ? hideTags
+          ? '隐藏（跟随全局）'
+          : '显示（跟随全局）'
+        : hideTags
+          ? '隐藏（本群设置）'
+          : '显示（本群设置）'
     const lines = [
       `⚙️ 本群 LuckyACM 配置（群 ${group.groupId}）：`,
       `1. 每日比赛提醒：${cr.enabled ? '✅ 开启' : '⏸️ 关闭'} | 时间 ${cr.pushTime} | 平台 ${cr.platforms.join(', ')} | 赛前 ${cr.preAlertMinutes} 分钟提醒`,
-      `2. 每日一题推送：${dp.enabled ? '✅ 开启' : '⏸️ 关闭'} | 时间 ${dp.pushTime} | 方式 ${dp.mode === 'ai-generate' ? 'AI 自主出题' : 'OJ 题库随机'}`,
+      `2. 每日一题推送：${dp.enabled ? '✅ 开启' : '⏸️ 关闭'} | 时间 ${dp.pushTime} | 方式 ${dp.mode === 'ai-generate' ? 'AI 自主出题' : 'OJ 题库随机'} | 题目标签：${tagDisplayNote}`,
     ]
     if (dp.mode === 'oj-search') {
       lines.push(
@@ -814,6 +832,7 @@ export class LuckyAcmService extends Service {
       groupCount: groups.length,
       contestReminderActiveGroups: groups.filter((g) => g.contestReminder.enabled).length,
       dailyProblemActiveGroups: groups.filter((g) => g.dailyProblem.enabled).length,
+      dailyHideTags: this._config.dailyProblem.hideTags,
       activeJudgeSessionCount: sessions.length,
     }
   }

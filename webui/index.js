@@ -64,7 +64,7 @@ const SETTINGS_SECTIONS = [
   },
   {
     title: '每日一题默认设置',
-    description: '默认推送时间、出题方式（OJ 搜题 / AI 出题）、标签难度与去重历史',
+    description: '默认推送时间、出题方式（OJ 搜题 / AI 出题）、标签筛选与隐藏、难度与去重历史',
     fields: ['dailyProblem'],
   },
   {
@@ -196,6 +196,8 @@ function cloneEditableGroup(group) {
     dailyProblem: {
       ...(group.dailyProblem || {}),
       tags: [...(group.dailyProblem?.tags || [])],
+      hideTags:
+        typeof group.dailyProblem?.hideTags === 'boolean' ? group.dailyProblem.hideTags : null,
     },
   }
 }
@@ -393,6 +395,15 @@ function GroupsTab({ status, onUpdated }) {
       value: b.sid,
       label: `${b.name || b.selfId} (${b.sid})`,
     })),
+  ]
+
+  const hideTagsOptions = [
+    {
+      value: 'inherit',
+      label: `跟随全局设置（当前：${status?.dailyHideTags ? '隐藏标签' : '显示标签'}）`,
+    },
+    { value: 'hide', label: '隐藏题目标签（防剧透算法分类）' },
+    { value: 'show', label: '显示题目标签' },
   ]
 
   const togglePlatform = (plat) => {
@@ -692,6 +703,27 @@ function GroupsTab({ status, onUpdated }) {
                           .split(/[,，]+/)
                           .map((s) => s.trim())
                           .filter(Boolean),
+                      },
+                    }),
+                }),
+              ),
+              h(
+                FieldLabel,
+                { label: '每日一题题目标签显示' },
+                h(SelectInput, {
+                  value:
+                    draft.dailyProblem.hideTags === true
+                      ? 'hide'
+                      : draft.dailyProblem.hideTags === false
+                        ? 'show'
+                        : 'inherit',
+                  options: hideTagsOptions,
+                  onChange: (v) =>
+                    setDraft({
+                      ...draft,
+                      dailyProblem: {
+                        ...draft.dailyProblem,
+                        hideTags: v === 'hide' ? true : v === 'show' ? false : null,
                       },
                     }),
                 }),

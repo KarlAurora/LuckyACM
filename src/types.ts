@@ -254,6 +254,8 @@ export interface GroupDailyProblemConfig {
   luoguDifficultyMax: number
   aiRequirement: string
   includeBrief: boolean
+  /** Optional per-group override for hiding problem tags in daily problem messages (`undefined` inherits global plugin setting). */
+  hideTags?: boolean
   lastPushedDate?: string
 }
 
@@ -275,7 +277,10 @@ export interface GroupConfigPatch {
   groupName?: string
   contestReminder?: Partial<Omit<GroupContestReminderConfig, 'alertedContestKeys'>>
   scoreboard?: Partial<GroupScoreboardConfig>
-  dailyProblem?: Partial<GroupDailyProblemConfig>
+  dailyProblem?: Partial<Omit<GroupDailyProblemConfig, 'hideTags'>> & {
+    /** `true` hides tags, `false` shows tags, `null` clears per-group override to inherit global setting. */
+    hideTags?: boolean | null
+  }
 }
 
 export interface AiConfigParseResult {

@@ -39,6 +39,8 @@ const SAMPLE_PROBLEM: OjProblem = {
 describe('AI client, NL config parser, and AI solution judge', () => {
   it('detects natural-language ACM config intents without hijacking regular chat', () => {
     expect(isLikelyNaturalLanguageConfigIntent('帮我把每日一题改成每天早上9点推CF 1600分的DP题')).toBe(true)
+    expect(isLikelyNaturalLanguageConfigIntent('每日一题隐藏题目标签')).toBe(true)
+    expect(isLikelyNaturalLanguageConfigIntent('把每日一题的标签隐藏掉')).toBe(true)
     expect(isLikelyNaturalLanguageConfigIntent('把比赛提醒时间调整到8点半')).toBe(true)
     expect(isLikelyNaturalLanguageConfigIntent('今天晚饭吃什么好呢')).toBe(false)
     expect(isLikelyNaturalLanguageConfigIntent('这道DP题好难啊')).toBe(false)
@@ -98,6 +100,22 @@ describe('AI client, NL config parser, and AI solution judge', () => {
     expect(updated.dailyProblem.mode).toBe('ai-generate')
     expect(updated.contestReminder.preAlertMinutes).toBe(25)
     expect(changes.length).toBeGreaterThan(3)
+
+    // Supports setting and clearing per-group dailyProblem.hideTags override
+    const hidePatch = await store.patchGroup('888888', { dailyProblem: { hideTags: true } })
+    expect(hidePatch.group.dailyProblem.hideTags).toBe(true)
+    expect(hidePatch.changes.some((c) => c.includes('隐藏'))).toBe(true)
+
+    const showPatch = await store.patchGroup('888888', { dailyProblem: { hideTags: false } })
+    expect(showPatch.group.dailyProblem.hideTags).toBe(false)
+    expect(showPatch.changes.some((c) => c.includes('显示'))).toBe(true)
+
+    const inheritPatch = await store.patchGroup('888888', { dailyProblem: { hideTags: null } })
+    expect(inheritPatch.group.dailyProblem.hideTags).toBeUndefined()
+    expect(inheritPatch.changes.some((c) => c.includes('跟随全局'))).toBe(true)
+
+    const noopInherit = await store.patchGroup('888888', { dailyProblem: { hideTags: null } })
+    expect(noopInherit.changes).toHaveLength(0)
   })
 
   it('falls back to loopback OpenAI bridge without requiring an API key', async () => {
