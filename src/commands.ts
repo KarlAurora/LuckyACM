@@ -5,11 +5,42 @@ import { parseNumericRangeToken } from './problems/daily.js'
 import { parseProblemReference } from './problems/fetcher.js'
 import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import type { LuckyAcmService } from './service.js'
-import type { ContestPlatform, DailyProblemSource, RandomPickMode } from './types.js'
+import type { ContestPlatform, DailyProblemSource, PluginLogger, RandomPickMode } from './types.js'
 import { asPlainMessage, formatErrorMessage, stripSatoriMarkup } from './utils/text.js'
 import { normalizePushTime } from './utils/time.js'
 
 const VALID_PLATFORM_SET = new Set<ContestPlatform>(ALL_CONTEST_PLATFORMS)
+
+type MemberRoleVerdict = 'admin' | 'member' | 'unknown'
+
+const ADMIN_ROLE_EXACT_SET = new Set([
+  'owner',
+  'admin',
+  'administrator',
+  'creator',
+  'master',
+  '群主',
+  '管理员',
+  '群管理',
+  '群管理员',
+  '频道主',
+  '频道管理员',
+  '超级管理员',
+  '管理',
+])
+
+const MEMBER_ROLE_EXACT_SET = new Set([
+  'member',
+  'normal',
+  'user',
+  'guest',
+  '成员',
+  '普通成员',
+  '群员',
+  '群成员',
+])
+
+const QQ_GUILD_ADMIN_ROLE_IDS = new Set(['2', '4', '5'])
 
 function getGroupKey(session: Session): string {
   return session.guildId || session.channelId || `direct:${session.userId ?? 'unknown'}`
@@ -21,22 +52,250 @@ function getDisplayName(session: Session): string {
   return (nick || userName || session.userId || '匿名成员').trim()
 }
 
-function isGroupAdminSession(session: Session): boolean {
-  if (session.isDirect) return true
-  const roles = session.event?.member?.roles ?? []
-  return roles.some((r) => {
-    const id = String(r.id ?? '').toLowerCase()
-    const name = String(r.name ?? '').toLowerCase()
-    return (
-      id === 'owner' ||
-      id === 'admin' ||
-      id === 'administrator' ||
-      name.includes('owner') ||
-      name.includes('admin') ||
-      name.includes('群主') ||
-      name.includes('管理')
-    )
+function normalizePlatformName(platform: string | undefined): string {
+  const p = String(platform ?? '').trim().toLowerCase()
+  return p === 'luckylillia' ? 'ntqq' : p
+}
+
+function normalizeOwnerEntry(entry: string): string {
+  const trimmed = entry.trim()
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx <= 0) return trimmed
+  const platform = normalizePlatformName(trimmed.slice(0, colonIdx))
+  return `${platform}:${trimmed.slice(colonIdx + 1)}`
+}
+
+function classifyRoleToken(token: unknown, allowQqGuildNumericIds: boolean): MemberRoleVerdict {
+  if (typeof token !== 'string') return 'unknown'
+  const normalized = token.trim().toLowerCase()
+  if (!normalized) return 'unknown'
+  if (ADMIN_ROLE_EXACT_SET.has(normalized)) return 'admin'
+  if (allowQqGuildNumericIds && QQ_GUILD_ADMIN_ROLE_IDS.has(normalized)) return 'admin'
+  if (
+    normalized.includes('owner') ||
+    normalized.includes('admin') ||
+    normalized.includes('群主') ||
+    normalized.includes('管理员') ||
+    normalized.includes('群管理') ||
+    normalized.includes('频道主')
+  ) {
+    return 'admin'
+  }
+  if (MEMBER_ROLE_EXACT_SET.has(normalized)) return 'member'
+  if (allowQqGuildNumericIds && normalized === '1') return 'member'
+  return 'unknown'
+}
+
+function classifyRoleEntry(entry: unknown, allowQqGuildNumericIds: boolean): MemberRoleVerdict {
+  if (typeof entry === 'string') {
+    return classifyRoleToken(entry, allowQqGuildNumericIds)
+  }
+  if (typeof entry === 'number' && allowQqGuildNumericIds) {
+    return classifyRoleToken(String(entry), true)
+  }
+  if (!entry || typeof entry !== 'object') return 'unknown'
+
+  const rec = entry as Record<string, unknown>
+  const candidates: string[] = []
+  if (typeof rec.id === 'string' || typeof rec.id === 'number') candidates.push(String(rec.id))
+  if (typeof rec.name === 'string') candidates.push(rec.name)
+  if (typeof rec.role === 'string') candidates.push(rec.role)
+
+  let sawMember = false
+  for (const candidate of candidates) {
+    const verdict = classifyRoleToken(candidate, allowQqGuildNumericIds)
+    if (verdict === 'admin') return 'admin'
+    if (verdict === 'member') sawMember = true
+  }
+  return sawMember ? 'member' : 'unknown'
+}
+
+export function evaluateMemberRole(
+  raw: unknown,
+  opts: { platform?: string; guildId?: string; allowNumericNtqqRole?: boolean } = {},
+  depth = 0,
+): MemberRoleVerdict {
+  if (!raw || typeof raw !== 'object') return 'unknown'
+  const obj = raw as Record<string, unknown>
+
+  if (
+    obj.is_owner === true ||
+    obj.isOwner === true ||
+    obj.is_admin === true ||
+    obj.isAdmin === true
+  ) {
+    return 'admin'
+  }
+
+  const platform = normalizePlatformName(opts.platform)
+  const allowQqGuildNumericIds =
+    platform === 'qqguild' || Boolean(opts.guildId?.startsWith('qqguild:'))
+  const allowNumericNtqqRole =
+    Boolean(opts.allowNumericNtqqRole) ||
+    platform === 'ntqq' ||
+    platform === 'onebot'
+
+  let sawMember = false
+
+  if (Array.isArray(obj.roles)) {
+    for (const entry of obj.roles) {
+      const verdict = classifyRoleEntry(entry, allowQqGuildNumericIds)
+      if (verdict === 'admin') return 'admin'
+      if (verdict === 'member') sawMember = true
+    }
+  }
+
+  if (typeof obj.role === 'string') {
+    const verdict = classifyRoleToken(obj.role, allowQqGuildNumericIds)
+    if (verdict === 'admin') return 'admin'
+    if (verdict === 'member') sawMember = true
+  } else if (typeof obj.role === 'number' && allowNumericNtqqRole) {
+    // NTQQ GroupMemberRole enum: 4 = owner, 3 = admin, 2 = normal member
+    if (obj.role === 4 || obj.role === 3) return 'admin'
+    if (obj.role === 2) sawMember = true
+  }
+
+  if (depth < 1 && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+    const nested = evaluateMemberRole(obj.data, opts, depth + 1)
+    if (nested === 'admin') return 'admin'
+    if (nested === 'member') sawMember = true
+  }
+
+  return sawMember ? 'member' : 'unknown'
+}
+
+function isBotOwnerSession(ctx: Context, session: Session): boolean {
+  const commands = ctx.commands as unknown as
+    | {
+        isOwner?: (s: Session) => boolean
+        settings?: { current?: { owners?: string[] } }
+      }
+    | undefined
+
+  if (commands && typeof commands.isOwner === 'function') {
+    try {
+      if (commands.isOwner(session)) return true
+    } catch {
+      // Fall through to settings inspection
+    }
+  }
+
+  const userId = String(
+    session.userId ?? session.event?.user?.id ?? session.event?.member?.user?.id ?? '',
+  ).trim()
+  const owners = commands?.settings?.current?.owners
+  if (!userId || !Array.isArray(owners) || owners.length === 0) return false
+
+  const platform = normalizePlatformName(session.platform || session.bot?.platform)
+  const scopedId = platform ? `${platform}:${userId}` : ''
+  return owners.some((raw) => {
+    if (typeof raw !== 'string') return false
+    const trimmed = raw.trim()
+    if (!trimmed) return false
+    return trimmed === userId || (scopedId !== '' && normalizeOwnerEntry(trimmed) === scopedId)
   })
+}
+
+/**
+ * Checks whether the current session belongs to a direct chat, an LLBot command owner,
+ * or a group owner/admin. Matches LLBot's native `CommandService.permitted()` flow by
+ * falling back to `bot.getGuildMember` (plus Satori role list and OneBot/NTQQ internal
+ * `getGroupMemberInfo`) when incoming message events omit `event.member.roles`.
+ */
+export async function hasGroupAdminPermission(
+  ctx: Context,
+  session: Session,
+  logger?: PluginLogger,
+): Promise<boolean> {
+  if (session.isDirect) return true
+  if (!session.guildId && session.channelId?.startsWith('private:')) return true
+  if (isBotOwnerSession(ctx, session)) return true
+
+  const guildId = session.guildId || (!session.channelId?.startsWith('private:') ? session.channelId : undefined)
+  const userId = session.userId || session.event?.user?.id || session.event?.member?.user?.id
+  const platform = session.platform || session.bot?.platform
+  const roleOpts = { platform, guildId }
+
+  // 1. Fast path: inspect role info already attached on the incoming event
+  const rawEvent = session.event as Record<string, unknown> | undefined
+  const rawData =
+    rawEvent?._data && typeof rawEvent._data === 'object'
+      ? (rawEvent._data as Record<string, unknown>)
+      : undefined
+  const eventSources: unknown[] = [rawEvent?.member, rawEvent?.sender, rawData?.sender]
+  for (const src of eventSources) {
+    if (evaluateMemberRole(src, roleOpts) === 'admin') {
+      return true
+    }
+  }
+
+  if (!guildId || !userId || !session.bot) {
+    return false
+  }
+
+  // 2. Primary LLBot/Satori API: fetch guild member info (NTQQ message events omit member.roles)
+  let resolvedVerdict: MemberRoleVerdict = 'unknown'
+  if (typeof session.bot.getGuildMember === 'function') {
+    try {
+      const member = await session.bot.getGuildMember(guildId, userId)
+      resolvedVerdict = evaluateMemberRole(member, roleOpts)
+      if (resolvedVerdict === 'admin') return true
+      if (resolvedVerdict === 'member') return false
+    } catch (err) {
+      logger?.debug(
+        `读取群成员信息失败 (getGuildMember ${guildId}/${userId})：${formatErrorMessage(err)}`,
+      )
+    }
+  }
+
+  // 3. Secondary Satori API: member role list if implemented by adapter
+  const botWithRoleList = session.bot as unknown as {
+    getGuildMemberRoleList?: (gId: string, uId: string) => Promise<{ data?: unknown[] } | unknown[]>
+  }
+  if (resolvedVerdict === 'unknown' && typeof botWithRoleList.getGuildMemberRoleList === 'function') {
+    try {
+      const list = await botWithRoleList.getGuildMemberRoleList(guildId, userId)
+      const roles = Array.isArray(list) ? list : list?.data
+      resolvedVerdict = evaluateMemberRole({ roles }, roleOpts)
+      if (resolvedVerdict === 'admin') return true
+      if (resolvedVerdict === 'member') return false
+    } catch (err) {
+      logger?.debug(
+        `读取群成员角色列表失败 (getGuildMemberRoleList ${guildId}/${userId})：${formatErrorMessage(err)}`,
+      )
+    }
+  }
+
+  // 4. Tertiary fallback: NTQQ / OneBot-compatible `bot.internal.getGroupMemberInfo`
+  const internal = session.bot.internal as
+    | { getGroupMemberInfo?: (params: Record<string, unknown>) => Promise<unknown> }
+    | undefined
+  if (resolvedVerdict === 'unknown' && typeof internal?.getGroupMemberInfo === 'function') {
+    try {
+      let info: unknown
+      try {
+        info = await internal.getGroupMemberInfo({ group_id: guildId, user_id: userId })
+      } catch (firstErr) {
+        if (/^\d{1,15}$/.test(guildId) && /^\d{1,15}$/.test(userId)) {
+          info = await internal.getGroupMemberInfo({
+            group_id: Number(guildId),
+            user_id: Number(userId),
+          })
+        } else {
+          throw firstErr
+        }
+      }
+      const verdict = evaluateMemberRole(info, { ...roleOpts, allowNumericNtqqRole: true })
+      if (verdict === 'admin') return true
+      if (verdict === 'member') return false
+    } catch (err) {
+      logger?.debug(
+        `读取群成员信息失败 (internal.getGroupMemberInfo ${guildId}/${userId})：${formatErrorMessage(err)}`,
+      )
+    }
+  }
+
+  return false
 }
 
 function parsePlatformsArg(raw: string): ContestPlatform[] {
@@ -146,8 +405,11 @@ export function registerAcmCommands(
         // Quick toggle subcommands: `on [08:30]` / `off`
         const toggleMatch = /^(on|开启|打开|off|关闭)(?:\s+(.+))?$/i.exec(action)
         if (toggleMatch) {
-          if (service.config.requireAdminForConfig && !isGroupAdminSession(session)) {
-            return asPlainMessage('需要群管理员权限才能修改本群比赛提醒设置。')
+          if (
+            service.config.requireAdminForConfig &&
+            !(await hasGroupAdminPermission(ctx, session, service.logger))
+          ) {
+            return asPlainMessage('需要群管理员权限（或机器人主人）才能修改本群比赛提醒设置。')
           }
           const enable = /^(?:on|开启|打开)$/i.test(toggleMatch[1])
           const timeArg = toggleMatch[2]?.trim()
@@ -387,8 +649,11 @@ export function registerAcmCommands(
 
         const toggleMatch = /^(on|开启|打开|off|关闭)(?:\s+(.+))?$/i.exec(action)
         if (toggleMatch) {
-          if (service.config.requireAdminForConfig && !isGroupAdminSession(session)) {
-            return asPlainMessage('需要群管理员权限才能开关本群每日一题定时推送。')
+          if (
+            service.config.requireAdminForConfig &&
+            !(await hasGroupAdminPermission(ctx, session, service.logger))
+          ) {
+            return asPlainMessage('需要群管理员权限（或机器人主人）才能开关本群每日一题定时推送。')
           }
           const enable = /^(?:on|开启|打开)$/i.test(toggleMatch[1])
           const timeArg = toggleMatch[2]?.trim()
@@ -412,8 +677,14 @@ export function registerAcmCommands(
 
         const refreshMatch = /^(?:refresh|reroll|换题|重抽|重新抽取)(?:\s+(ai|oj))?$/i.exec(action)
         const forceRegenerate = Boolean(options.refresh || refreshMatch)
-        if (forceRegenerate && service.config.requireAdminForConfig && !isGroupAdminSession(session)) {
-          return asPlainMessage('重新抽取并替换今日每日一题需要群管理员权限；如需额外随机刷题请使用「随机推题」。')
+        if (
+          forceRegenerate &&
+          service.config.requireAdminForConfig &&
+          !(await hasGroupAdminPermission(ctx, session, service.logger))
+        ) {
+          return asPlainMessage(
+            '重新抽取并替换今日每日一题需要群管理员权限（或机器人主人）；如需额外随机刷题请使用「随机推题」。',
+          )
         }
 
         try {
@@ -710,8 +981,11 @@ export function registerAcmCommands(
     if (!isLikelyNaturalLanguageConfigIntent(text)) {
       return next()
     }
-    if (service.config.requireAdminForConfig && !isGroupAdminSession(session)) {
-      await session.reply(asPlainMessage('修改本群 LuckyACM 定时/题库配置需要群管理员权限哦。'))
+    if (
+      service.config.requireAdminForConfig &&
+      !(await hasGroupAdminPermission(ctx, session, service.logger))
+    ) {
+      await session.reply(asPlainMessage('修改本群 LuckyACM 定时/题库配置需要群管理员权限（或机器人主人）哦。'))
       return
     }
 
