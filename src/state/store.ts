@@ -25,7 +25,14 @@ import type {
 } from '../types.js'
 import { atomicWriteJson, readJsonFileSafely } from '../utils/storage.js'
 import { formatErrorMessage, truncateText } from '../utils/text.js'
-import { normalizePushTime } from '../utils/time.js'
+import {
+  addDaysToDateKey,
+  DAILY_PROBLEM_GRACE_MINUTES,
+  getDailyPushCycle,
+  getZonedDateParts,
+  getZonedDateTimeMs,
+  normalizePushTime,
+} from '../utils/time.js'
 
 export const STATE_SCHEMA_VERSION = 1
 const MAX_LOG_ENTRIES = 200
@@ -166,8 +173,23 @@ function slimDailyRecord(rec: DailyProblemRecord): DailyProblemRecord | null {
   }
   const problem = hydrateProblem(rec.problem, { keepStatement: false })
   if (!problem) return null
+  const cycleKey = typeof rec.cycleKey === 'string' && rec.cycleKey.trim() ? rec.cycleKey.trim() : undefined
+  const cycleStartAtMs =
+    typeof rec.cycleStartAtMs === 'number' && Number.isFinite(rec.cycleStartAtMs)
+      ? rec.cycleStartAtMs
+      : undefined
+  const nextPushAtMs =
+    typeof rec.nextPushAtMs === 'number' && Number.isFinite(rec.nextPushAtMs)
+      ? rec.nextPushAtMs
+      : undefined
+  const pushTime =
+    typeof rec.pushTime === 'string' ? (normalizePushTime(rec.pushTime) ?? undefined) : undefined
   return {
     dateKey: rec.dateKey.trim(),
+    ...(cycleKey ? { cycleKey } : {}),
+    ...(cycleStartAtMs !== undefined ? { cycleStartAtMs } : {}),
+    ...(nextPushAtMs !== undefined ? { nextPushAtMs } : {}),
+    ...(pushTime ? { pushTime } : {}),
     pushedAtMs:
       typeof rec.pushedAtMs === 'number' && Number.isFinite(rec.pushedAtMs)
         ? rec.pushedAtMs
@@ -281,23 +303,30 @@ function hydrateJudgeSession(raw: unknown, maxAttempts: number): ActiveJudgeSess
   }
 }
 
+function sortDailyRecordsNewestFirst(records: DailyProblemRecord[]): DailyProblemRecord[] {
+  return records.sort((a, b) => {
+    const startDiff = (b.cycleStartAtMs ?? b.pushedAtMs ?? 0) - (a.cycleStartAtMs ?? a.pushedAtMs ?? 0)
+    if (startDiff !== 0) return startDiff
+    return (b.pushedAtMs ?? 0) - (a.pushedAtMs ?? 0)
+  })
+}
+
 function mergeDailyRecords(
   primary: DailyProblemRecord[],
   secondary: DailyProblemRecord[],
   limit: number,
 ): DailyProblemRecord[] {
-  const byDate = new Map<string, DailyProblemRecord>()
+  const byCycle = new Map<string, DailyProblemRecord>()
   for (const raw of [...secondary, ...primary]) {
     const rec = slimDailyRecord(raw)
     if (!rec) continue
-    const existing = byDate.get(rec.dateKey)
+    const dedupeKey = rec.cycleKey || rec.dateKey
+    const existing = byCycle.get(dedupeKey)
     if (!existing || (rec.pushedAtMs ?? 0) >= (existing.pushedAtMs ?? 0)) {
-      byDate.set(rec.dateKey, rec)
+      byCycle.set(dedupeKey, rec)
     }
   }
-  return [...byDate.values()]
-    .sort((a, b) => (b.pushedAtMs ?? 0) - (a.pushedAtMs ?? 0))
-    .slice(0, limit)
+  return sortDailyRecordsNewestFirst([...byCycle.values()]).slice(0, limit)
 }
 
 function mergeRandomRecords(
@@ -694,6 +723,9 @@ export class AcmStateStore {
       if (typeof dp.lastPushedDate === 'string') {
         base.dailyProblem.lastPushedDate = dp.lastPushedDate
       }
+      if (typeof dp.lastPushedCycleKey === 'string' && dp.lastPushedCycleKey.trim()) {
+        base.dailyProblem.lastPushedCycleKey = dp.lastPushedCycleKey.trim()
+      }
     }
 
     if (typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)) {
@@ -780,6 +812,7 @@ export class AcmStateStore {
   async patchGroup(
     groupId: string,
     patch: GroupConfigPatch,
+    options: { nowMs?: number } = {},
   ): Promise<{ group: GroupAcmSettings; changes: string[] }> {
     const group = this.getOrCreateGroup(groupId, {
       channelId: patch.channelId,
@@ -794,6 +827,8 @@ export class AcmStateStore {
       this.groups.set(groupId, group)
     }
     const changes: string[] = []
+    const prevDailyPushTime = group.dailyProblem.pushTime
+    let dailyPushTimeChanged = false
 
     if (typeof patch.channelId === 'string') {
       const nextCh = patch.channelId.trim()
@@ -900,6 +935,7 @@ export class AcmStateStore {
         if (norm && norm !== group.dailyProblem.pushTime) {
           group.dailyProblem.pushTime = norm
           changes.push(`每日一题时间：${norm}`)
+          dailyPushTimeChanged = true
         }
       }
       if (
@@ -995,10 +1031,72 @@ export class AcmStateStore {
       }
     }
 
+    let dailyHistoryMutated = false
+    if (dailyPushTimeChanged) {
+      dailyHistoryMutated = this.realignActiveDailyWindow(
+        groupId,
+        group,
+        prevDailyPushTime,
+        options.nowMs ?? Date.now(),
+      )
+    }
+
     group.updatedAtMs = Date.now()
     this.dirtyGroups.add(groupId)
-    await this.persistGroups()
+    if (dailyHistoryMutated) {
+      this.dirtyDailyGroups.add(groupId)
+      await Promise.all([this.persistGroups(), this.persistHistory()])
+    } else {
+      await this.persistGroups()
+    }
     return { group, changes }
+  }
+
+  /**
+   * When a group's `dailyProblem.pushTime` changes while a daily problem is currently active,
+   * realign that active record's `nextPushAtMs` to the new next scheduled push boundary so
+   * the current problem stays active continuously from the previous push until the next push.
+   */
+  private realignActiveDailyWindow(
+    groupId: string,
+    group: GroupAcmSettings,
+    prevPushTime: string,
+    nowMs: number,
+  ): boolean {
+    const list = this.dailyHistory.get(groupId)
+    if (!list || list.length === 0) return false
+    const tz = this.getConfig().timezone
+    const active = list.find((rec) => {
+      const prevWin = this.resolveRecordWindow(rec, prevPushTime, tz)
+      return nowMs >= prevWin.startAtMs && nowMs < prevWin.nextPushAtMs
+    })
+    if (!active) return false
+
+    const prevWin = this.resolveRecordWindow(active, prevPushTime, tz)
+    const newPushTime = group.dailyProblem.pushTime
+    const zonedNow = getZonedDateParts(nowMs, tz)
+    const todayAtNewPush = getZonedDateTimeMs(zonedNow.dateKey, newPushTime, tz)
+    const tomorrowAtNewPush = getZonedDateTimeMs(addDaysToDateKey(zonedNow.dateKey, 1), newPushTime, tz)
+    if (todayAtNewPush === null || tomorrowAtNewPush === null) return false
+
+    const alreadyPushedToday = group.dailyProblem.lastPushedDate === zonedNow.dateKey
+    let nextPushAtMs: number
+    if (alreadyPushedToday) {
+      nextPushAtMs = tomorrowAtNewPush
+    } else if (nowMs < todayAtNewPush) {
+      nextPushAtMs = todayAtNewPush
+    } else if (nowMs <= todayAtNewPush + DAILY_PROBLEM_GRACE_MINUTES * 60_000) {
+      nextPushAtMs = todayAtNewPush
+    } else {
+      nextPushAtMs = group.dailyProblem.enabled ? tomorrowAtNewPush : todayAtNewPush
+    }
+
+    if (nextPushAtMs <= prevWin.startAtMs) return false
+    active.cycleStartAtMs = prevWin.startAtMs
+    active.nextPushAtMs = nextPushAtMs
+    active.pushTime = newPushTime
+    if (!active.cycleKey) active.cycleKey = prevWin.cycleKey
+    return true
   }
 
   async markContestDailySent(groupId: string, dateKey: string): Promise<void> {
@@ -1025,27 +1123,84 @@ export class AcmStateStore {
     }
   }
 
+  /**
+   * Resolves a stored `DailyProblemRecord`'s effective push-to-push active window `[startAtMs, nextPushAtMs)`.
+   * Legacy records saved before cycle timestamps were persisted derive their window from `pushedAtMs` + `pushTime`.
+   */
+  resolveRecordWindow(
+    record: DailyProblemRecord,
+    pushTime?: string,
+    timeZone?: string,
+  ): { startAtMs: number; nextPushAtMs: number; cycleKey: string } {
+    const cfg = this.getConfig()
+    const effectiveTz = timeZone ?? cfg.timezone
+    const effectivePushTime = record.pushTime || pushTime || cfg.dailyProblem.defaultPushTime
+    if (
+      typeof record.cycleStartAtMs === 'number' &&
+      Number.isFinite(record.cycleStartAtMs) &&
+      typeof record.nextPushAtMs === 'number' &&
+      Number.isFinite(record.nextPushAtMs) &&
+      record.nextPushAtMs > record.cycleStartAtMs
+    ) {
+      return {
+        startAtMs: record.cycleStartAtMs,
+        nextPushAtMs: record.nextPushAtMs,
+        cycleKey: record.cycleKey || `${record.dateKey}@${effectivePushTime}`,
+      }
+    }
+    const derived = getDailyPushCycle(record.pushedAtMs, effectivePushTime, effectiveTz)
+    return {
+      startAtMs: derived.startAtMs,
+      nextPushAtMs: derived.nextPushAtMs,
+      cycleKey: record.cycleKey || derived.cycleKey,
+    }
+  }
+
   async recordDailyProblem(
     groupId: string,
     record: DailyProblemRecord,
-    options: { markScheduledPush?: boolean } = {},
+    options: { markScheduledPush?: boolean; replaceCurrent?: boolean } = {},
   ): Promise<void> {
     const group = this.getOrCreateGroup(groupId, { persist: false })
     if (!this.groups.has(groupId)) this.groups.set(groupId, group)
+    const cfg = this.getConfig()
+    const list = this.dailyHistory.get(groupId) ?? []
+    const slimmed = slimDailyRecord(record) ?? record
+    const newWin = this.resolveRecordWindow(slimmed, group.dailyProblem.pushTime, cfg.timezone)
+
     if (options.markScheduledPush) {
-      group.dailyProblem.lastPushedDate = record.dateKey
+      group.dailyProblem.lastPushedDate = slimmed.dateKey
+      group.dailyProblem.lastPushedCycleKey = slimmed.cycleKey || newWin.cycleKey
     }
     group.updatedAtMs = Date.now()
     this.dirtyGroups.add(groupId)
 
-    const list = this.dailyHistory.get(groupId) ?? []
-    const slimmed = slimDailyRecord(record) ?? record
-    const existingIdx = list.findIndex((item) => item.dateKey === slimmed.dateKey)
+    const existingIdx = list.findIndex((item) => {
+      if (slimmed.cycleKey && item.cycleKey) {
+        return item.cycleKey === slimmed.cycleKey
+      }
+      const itemWin = this.resolveRecordWindow(item, group.dailyProblem.pushTime, cfg.timezone)
+      return (
+        itemWin.cycleKey === newWin.cycleKey ||
+        (itemWin.startAtMs === newWin.startAtMs && itemWin.nextPushAtMs === newWin.nextPushAtMs)
+      )
+    })
+
     if (existingIdx >= 0) {
       list.splice(existingIdx, 1)
+    } else if (options.replaceCurrent && list.length > 0) {
+      const activeIdx = list.findIndex((item) => {
+        const itemWin = this.resolveRecordWindow(item, group.dailyProblem.pushTime, cfg.timezone)
+        return slimmed.pushedAtMs >= itemWin.startAtMs && slimmed.pushedAtMs < itemWin.nextPushAtMs
+      })
+      if (activeIdx >= 0) {
+        list.splice(activeIdx, 1)
+      }
     }
+
     list.unshift(slimmed)
-    const maxLen = this.getConfig().dailyProblem.historyLimit
+    sortDailyRecordsNewestFirst(list)
+    const maxLen = cfg.dailyProblem.historyLimit
     if (list.length > maxLen) list.length = maxLen
     this.dailyHistory.set(groupId, list)
     this.dirtyDailyGroups.add(groupId)
@@ -1053,13 +1208,68 @@ export class AcmStateStore {
     await Promise.all([this.persistGroups(), this.persistHistory()])
   }
 
-  async markDailyScheduledSent(groupId: string, dateKey: string): Promise<void> {
+  async markDailyScheduledSent(groupId: string, dateKey: string, cycleKey?: string): Promise<void> {
     const group = this.getOrCreateGroup(groupId, { persist: false })
     if (!this.groups.has(groupId)) this.groups.set(groupId, group)
     group.dailyProblem.lastPushedDate = dateKey
+    if (cycleKey) {
+      group.dailyProblem.lastPushedCycleKey = cycleKey
+    }
     group.updatedAtMs = Date.now()
     this.dirtyGroups.add(groupId)
     await this.persistGroups()
+  }
+
+  /**
+   * Returns the active daily problem for the current push-to-push cycle `[this push, next push)`.
+   * When `deferToPendingScheduledPush` is true and a scheduled push for the newly started cycle is
+   * imminent (within the scheduler grace window and not yet sent), keeps returning the previous
+   * active problem so manual queries never scoop the upcoming push before it is delivered.
+   */
+  getCurrentDailyProblem(
+    groupId: string,
+    options: {
+      nowMs?: number
+      pushTime?: string
+      timeZone?: string
+      deferToPendingScheduledPush?: boolean
+      graceMinutes?: number
+    } = {},
+  ): DailyProblemRecord | undefined {
+    const list = this.dailyHistory.get(groupId)
+    if (!list || list.length === 0) return undefined
+
+    const cfg = this.getConfig()
+    const group = this.groups.get(groupId)
+    const nowMs = options.nowMs ?? Date.now()
+    const timeZone = options.timeZone ?? cfg.timezone
+    const pushTime = options.pushTime ?? group?.dailyProblem.pushTime ?? cfg.dailyProblem.defaultPushTime
+
+    for (const rec of list) {
+      const win = this.resolveRecordWindow(rec, pushTime, timeZone)
+      if (nowMs >= win.startAtMs && nowMs < win.nextPushAtMs) {
+        return rec
+      }
+    }
+
+    if (options.deferToPendingScheduledPush && group?.dailyProblem.enabled) {
+      const currentCycle = getDailyPushCycle(nowMs, pushTime, timeZone)
+      const graceMs = (options.graceMinutes ?? DAILY_PROBLEM_GRACE_MINUTES) * 60_000
+      const isPendingScheduledPush =
+        group.dailyProblem.lastPushedDate !== currentCycle.dateKey &&
+        nowMs >= currentCycle.startAtMs &&
+        nowMs <= currentCycle.startAtMs + graceMs
+      if (isPendingScheduledPush) {
+        const prev = list.find((rec) => rec.pushedAtMs <= nowMs)
+        if (prev) return prev
+      }
+    }
+
+    return undefined
+  }
+
+  getDailyProblemByCycle(groupId: string, cycleKey: string): DailyProblemRecord | undefined {
+    return this.dailyHistory.get(groupId)?.find((item) => item.cycleKey === cycleKey)
   }
 
   getDailyProblemByDate(groupId: string, dateKey: string): DailyProblemRecord | undefined {

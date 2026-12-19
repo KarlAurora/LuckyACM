@@ -1094,13 +1094,13 @@ function DailyTab() {
       ctx.toast(
         push
           ? res.sent
-            ? '今日每日一题已推送到群'
+            ? '当前周期每日一题已推送到群'
             : '生成成功但未找到在线机器人'
           : res.isCachedToday
-            ? '已读取该群今日固定的每日一题'
+            ? '已读取该群当前周期固定的每日一题'
             : forceRegenerate
-              ? '已重新抽取今日每日一题'
-              : '已生成今日每日一题',
+              ? '已重新抽取当前周期每日一题'
+              : '已生成当前周期每日一题',
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -1145,11 +1145,11 @@ function DailyTab() {
     h(
       'div',
       { style: STYLES.card },
-      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🎯 今日每日一题（按日固定）'),
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🎯 每日一题（按推送周期固定）'),
       h(
         'div',
         { className: 'text-theme-muted', style: { fontSize: 12 } },
-        '同一群组在同一天内重复请求始终返回同一道已固定题目，并由 AI 总结完整题意与数据范围；如需重新抽取请点击「强制换题」。',
+        '以「本次推送到下次推送」为一个周期固定存储同一道每日一题，推送前重复请求始终返回当前周期题目，不会提前抽取下一期；并由 AI 总结完整题意与数据范围。如需重新抽取请点击「强制换题」。',
       ),
       h(
         'div',
@@ -1177,9 +1177,9 @@ function DailyTab() {
       h(
         'div',
         { style: STYLES.rowWrap },
-        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void runDaily(false, false) }, '查看 / 生成今日题'),
+        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void runDaily(false, false) }, '查看 / 生成当前题'),
         h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(false, true) }, '强制换题'),
-        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(true, false) }, '推送今日题到群'),
+        h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void runDaily(true, false) }, '推送当前题到群'),
       ),
       dailyOutput ? h('pre', { style: STYLES.pre }, dailyOutput) : null,
     ),

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { Context } from '@luckylillia-dev/plugin-sdk'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as acmPlugin from '../src/index.js'
-import { apply, WEBUI_API_PREFIX } from '../src/index.js'
+import { apply, formatDailyCycleRange, getDailyPushCycle, WEBUI_API_PREFIX } from '../src/index.js'
 import { createJsonResponse, createMockContext } from './helpers/mock-context.js'
 
 const tempDirs: string[] = []
@@ -402,7 +402,7 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     expect(pinnedFirst).toBeDefined()
     expect(r1.returned).toContain(pinnedFirst!.problem.problemId)
     expect(r2.returned).toContain(pinnedFirst!.problem.problemId)
-    expect(r2.returned).toContain('今日固定题目')
+    expect(r2.returned).toContain('当前周期固定')
     expect(r1.returned).toContain('题意简述（AI 总结）')
     expect(r1.returned).toContain('1 ≤ n ≤ 3×10^5')
 
@@ -605,6 +605,360 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     expect(randomApiHidden.data.message).not.toContain('标签 dp')
 
     reloadedHarness.disposeAll()
+    harness.disposeAll()
+  })
+
+  it('stores current daily problem per push-to-push cycle instead of calendar day and prevents premature pre-push fetching', async () => {
+    // 1. Direct push-cycle boundary math (including before-push, exact-push, and year-end rollover)
+    const beforePush = getDailyPushCycle(Date.parse('2026-12-19T00:05:00+08:00'), '20:00', 'Asia/Shanghai')
+    expect(beforePush.dateKey).toBe('2026-12-18')
+    expect(beforePush.cycleKey).toBe('2026-12-18@20:00')
+    expect(beforePush.startAtMs).toBe(Date.parse('2026-12-18T20:00:00+08:00'))
+    expect(beforePush.nextPushAtMs).toBe(Date.parse('2026-12-19T20:00:00+08:00'))
+    expect(formatDailyCycleRange(beforePush.startAtMs, beforePush.nextPushAtMs, 'Asia/Shanghai')).toBe(
+      '2026-12-18 20:00 ~ 12-19 20:00',
+    )
+
+    const atPush = getDailyPushCycle(Date.parse('2026-12-19T20:00:00+08:00'), '20:00', 'Asia/Shanghai')
+    expect(atPush.dateKey).toBe('2026-12-19')
+    expect(atPush.cycleKey).toBe('2026-12-19@20:00')
+    expect(atPush.startAtMs).toBe(Date.parse('2026-12-19T20:00:00+08:00'))
+    expect(atPush.nextPushAtMs).toBe(Date.parse('2026-12-20T20:00:00+08:00'))
+
+    const yearRollover = getDailyPushCycle(Date.parse('2027-01-01T08:59:00+08:00'), '09:00', 'Asia/Shanghai')
+    expect(yearRollover.dateKey).toBe('2026-12-31')
+    expect(formatDailyCycleRange(yearRollover.startAtMs, yearRollover.nextPushAtMs, 'Asia/Shanghai')).toBe(
+      '2026-12-31 09:00 ~ 2027-01-01 09:00',
+    )
+
+    // 2. Full push-to-push lifecycle across midnight, pending scheduled push window, reroll, pushTime edit & legacy fallback
+    const dataDir = makeTempDir()
+    const harness = createMockContext({
+      storageDir: dataDir,
+      httpRules: [
+        {
+          match: 'codeforces.com/api/problemset.problems',
+          handler: () =>
+            createJsonResponse({
+              status: 'OK',
+              result: {
+                problems: [
+                  { contestId: 1900, index: 'C', name: "Anji's Binary Tree", rating: 1500, tags: ['dp'] },
+                  { contestId: 1901, index: 'D', name: 'Yet Another Monster Fight', rating: 1600, tags: ['dp'] },
+                  { contestId: 1902, index: 'E', name: 'Collapsing Strings', rating: 1700, tags: ['dp'] },
+                  { contestId: 1903, index: 'F', name: 'Babysitting', rating: 1800, tags: ['dp'] },
+                ],
+                problemStatistics: [
+                  { contestId: 1900, index: 'C', solvedCount: 15000 },
+                  { contestId: 1901, index: 'D', solvedCount: 12000 },
+                  { contestId: 1902, index: 'E', solvedCount: 9000 },
+                  { contestId: 1903, index: 'F', solvedCount: 6000 },
+                ],
+              },
+            }),
+        },
+      ],
+    })
+
+    const service = apply(harness.ctx, {}, { dataDir, rng: () => 0 })
+    await service.waitUntilReady()
+
+    await service.updateGroupConfig('group-cycle', {
+      dailyProblem: {
+        enabled: true,
+        pushTime: '20:00',
+        mode: 'oj-search',
+        source: 'codeforces',
+        tags: ['dp'],
+        ratingMin: 1400,
+        ratingMax: 1900,
+        includeBrief: false,
+      },
+    })
+
+    // Dec 18 20:00 -> Scheduled push #1 pins Problem A for [Dec 18 20:00, Dec 19 20:00)
+    const dec18Push = Date.parse('2026-12-18T20:00:00+08:00')
+    const t1 = await service.scheduler.tick(dec18Push)
+    expect(t1.dailyProblemsSent).toBe(1)
+    const probA = service.store.getLatestDailyProblem('group-cycle')!
+    expect(probA.problem.problemId).toBe('CF1900C')
+    expect(probA.cycleKey).toBe('2026-12-18@20:00')
+    expect(probA.cycleStartAtMs).toBe(Date.parse('2026-12-18T20:00:00+08:00'))
+    expect(probA.nextPushAtMs).toBe(Date.parse('2026-12-19T20:00:00+08:00'))
+
+    // Dec 19 00:05 (after midnight!) & Dec 19 19:59:59 (1s before push!) must BOTH return Problem A
+    const afterMidnight = await service.generateDailyProblemForGroup('group-cycle', {
+      nowMs: Date.parse('2026-12-19T00:05:00+08:00'),
+    })
+    expect(afterMidnight.isCachedToday).toBe(true)
+    expect(afterMidnight.record.problem.problemId).toBe('CF1900C')
+    expect(afterMidnight.message).toContain('2026-12-18 20:00 ~ 12-19 20:00 · 当前周期固定')
+
+    const justBeforePush = await service.generateDailyProblemForGroup('group-cycle', {
+      nowMs: Date.parse('2026-12-19T19:59:59+08:00'),
+    })
+    expect(justBeforePush.isCachedToday).toBe(true)
+    expect(justBeforePush.record.problem.problemId).toBe('CF1900C')
+
+    // Dec 19 20:00:10 (after 20:00:00, BEFORE scheduler's tick runs!) must still defer to pending push
+    const pendingPushRead = await service.generateDailyProblemForGroup('group-cycle', {
+      nowMs: Date.parse('2026-12-19T20:00:10+08:00'),
+    })
+    expect(pendingPushRead.isCachedToday).toBe(true)
+    expect(pendingPushRead.record.problem.problemId).toBe('CF1900C')
+    expect(service.store.getDailyHistory('group-cycle')).toHaveLength(1)
+
+    // Dec 19 20:00:30 -> Scheduled push #2 fires and transitions current daily problem to fresh Problem B!
+    const t2 = await service.scheduler.tick(Date.parse('2026-12-19T20:00:30+08:00'))
+    expect(t2.dailyProblemsSent).toBe(1)
+    const probB = service.store.getLatestDailyProblem('group-cycle')!
+    expect(probB.problem.problemId).toBe('CF1901D')
+    expect(probB.cycleKey).toBe('2026-12-19@20:00')
+    expect(service.store.getDailyHistory('group-cycle')).toHaveLength(2)
+
+    // Dec 19 20:01 -> Interactive query now returns Problem B
+    const afterPush2 = await service.generateDailyProblemForGroup('group-cycle', {
+      nowMs: Date.parse('2026-12-19T20:01:00+08:00'),
+    })
+    expect(afterPush2.isCachedToday).toBe(true)
+    expect(afterPush2.record.problem.problemId).toBe('CF1901D')
+
+    // Dec 20 14:00 (before Dec 20 20:00 push) -> Admin reroll replaces CURRENT cycle [Dec 19 20:00, Dec 20 20:00)
+    // WITHOUT stealing or blocking Dec 20's 20:00 scheduled push!
+    const rerolled = await service.generateDailyProblemForGroup('group-cycle', {
+      forceRegenerate: true,
+      nowMs: Date.parse('2026-12-20T14:00:00+08:00'),
+    })
+    expect(rerolled.isCachedToday).toBe(false)
+    expect(rerolled.record.problem.problemId).toBe('CF1902E')
+    expect(rerolled.record.cycleKey).toBe('2026-12-19@20:00')
+    expect(rerolled.record.nextPushAtMs).toBe(Date.parse('2026-12-20T20:00:00+08:00'))
+    expect(service.store.getDailyHistory('group-cycle')).toHaveLength(2)
+
+    // Dec 20 20:00 -> Scheduled push #3 STILL fires cleanly and advances to a new problem!
+    const t3 = await service.scheduler.tick(Date.parse('2026-12-20T20:00:00+08:00'))
+    expect(t3.dailyProblemsSent).toBe(1)
+    const probC = service.store.getLatestDailyProblem('group-cycle')!
+    expect(probC.problem.problemId).not.toBe('CF1902E')
+    expect(probC.problem.problemId).not.toBe('CF1900C')
+    expect(probC.cycleKey).toBe('2026-12-20@20:00')
+    expect(service.store.getDailyHistory('group-cycle')).toHaveLength(3)
+
+    // Missed scheduled push recovery: skip Dec 21 20:00~20:30, then query at Dec 21 21:00 (past grace window)
+    const missedRecovery = await service.generateDailyProblemForGroup('group-cycle', {
+      nowMs: Date.parse('2026-12-21T21:00:00+08:00'),
+    })
+    expect(missedRecovery.isCachedToday).toBe(false)
+    expect(missedRecovery.record.cycleKey).toBe('2026-12-21@20:00')
+    expect(missedRecovery.record.nextPushAtMs).toBe(Date.parse('2026-12-22T20:00:00+08:00'))
+
+    // Persisted cycle metadata (`cycleKey`, `cycleStartAtMs`, `nextPushAtMs`, `lastPushedCycleKey`) survives reload
+    await service.dispose()
+    const reloadHarness = createMockContext({ storageDir: dataDir })
+    const reloaded = apply(reloadHarness.ctx, {}, { dataDir })
+    await reloaded.waitUntilReady()
+    const reloadedGroup = reloaded.store.getGroup('group-cycle')
+    expect(reloadedGroup?.dailyProblem.lastPushedCycleKey).toBe('2026-12-20@20:00')
+    const reloadedActive = reloaded.store.getCurrentDailyProblem('group-cycle', {
+      nowMs: Date.parse('2026-12-22T10:00:00+08:00'),
+    })
+    expect(reloadedActive?.cycleKey).toBe('2026-12-21@20:00')
+    expect(reloadedActive?.nextPushAtMs).toBe(Date.parse('2026-12-22T20:00:00+08:00'))
+
+    await reloaded.dispose()
+    reloadHarness.disposeAll()
+    harness.disposeAll()
+  })
+
+  it('handles pre-first-push queries, disabled-schedule pushTime rollover, pushTime edits, midnight wrap-around, and legacy records', async () => {
+    const dataDir = makeTempDir()
+    const harness = createMockContext({
+      storageDir: dataDir,
+      httpRules: [
+        {
+          match: 'codeforces.com/api/problemset.problems',
+          handler: () =>
+            createJsonResponse({
+              status: 'OK',
+              result: {
+                problems: [
+                  { contestId: 1900, index: 'C', name: "Anji's Binary Tree", rating: 1500, tags: ['dp'] },
+                  { contestId: 1901, index: 'D', name: 'Yet Another Monster Fight', rating: 1600, tags: ['dp'] },
+                  { contestId: 1902, index: 'E', name: 'Collapsing Strings', rating: 1700, tags: ['dp'] },
+                ],
+                problemStatistics: [
+                  { contestId: 1900, index: 'C', solvedCount: 15000 },
+                  { contestId: 1901, index: 'D', solvedCount: 12000 },
+                  { contestId: 1902, index: 'E', solvedCount: 9000 },
+                ],
+              },
+            }),
+        },
+      ],
+    })
+
+    const service = apply(harness.ctx, {}, { dataDir, rng: () => 0 })
+    await service.waitUntilReady()
+
+    // 1. Brand-new group querying BEFORE its first scheduled push does NOT spoil the upcoming push
+    await service.updateGroupConfig('group-fresh', {
+      dailyProblem: {
+        enabled: true,
+        pushTime: '20:00',
+        mode: 'oj-search',
+        source: 'codeforces',
+        tags: ['dp'],
+        ratingMin: 1400,
+        ratingMax: 1900,
+        includeBrief: false,
+      },
+    })
+    const earlyFirst = await service.generateDailyProblemForGroup('group-fresh', {
+      nowMs: Date.parse('2026-12-19T14:00:00+08:00'),
+    })
+    expect(earlyFirst.isCachedToday).toBe(false)
+    expect(earlyFirst.record.cycleKey).toBe('2026-12-18@20:00')
+    expect(earlyFirst.record.nextPushAtMs).toBe(Date.parse('2026-12-19T20:00:00+08:00'))
+    const earlyRepeat = await service.generateDailyProblemForGroup('group-fresh', {
+      nowMs: Date.parse('2026-12-19T18:00:00+08:00'),
+    })
+    expect(earlyRepeat.isCachedToday).toBe(true)
+    expect(earlyRepeat.record.problem.problemId).toBe(earlyFirst.record.problem.problemId)
+    // At 20:00, scheduled push rolls over to [Dec 19 20:00, Dec 20 20:00) and pushes a DIFFERENT problem!
+    const tFresh = await service.scheduler.tick(Date.parse('2026-12-19T20:00:00+08:00'))
+    expect(tFresh.dailyProblemsSent).toBe(1)
+    const freshPushed = service.store.getLatestDailyProblem('group-fresh')!
+    expect(freshPushed.cycleKey).toBe('2026-12-19@20:00')
+    expect(freshPushed.problem.problemId).not.toBe(earlyFirst.record.problem.problemId)
+    await service.updateGroupConfig('group-fresh', { dailyProblem: { enabled: false } })
+
+    // 2. Scheduled push disabled (`enabled: false`): still rolls over at `pushTime` instead of midnight
+    await service.updateGroupConfig('group-manual', {
+      dailyProblem: {
+        enabled: false,
+        pushTime: '09:00',
+        mode: 'oj-search',
+        source: 'codeforces',
+        tags: ['dp'],
+        ratingMin: 1400,
+        ratingMax: 1900,
+        includeBrief: false,
+      },
+    })
+    const m1 = await service.generateDailyProblemForGroup('group-manual', {
+      nowMs: Date.parse('2026-12-18T14:00:00+08:00'),
+    })
+    const m2 = await service.generateDailyProblemForGroup('group-manual', {
+      nowMs: Date.parse('2026-12-19T08:30:00+08:00'),
+    })
+    expect(m2.isCachedToday).toBe(true)
+    expect(m2.record.problem.problemId).toBe(m1.record.problem.problemId)
+    const m3 = await service.generateDailyProblemForGroup('group-manual', {
+      nowMs: Date.parse('2026-12-19T09:05:00+08:00'),
+    })
+    expect(m3.isCachedToday).toBe(false)
+    expect(m3.record.cycleKey).toBe('2026-12-19@09:00')
+    expect(m3.record.problem.problemId).not.toBe(m1.record.problem.problemId)
+
+    // 3. Changing pushTime after a push realigns the active record's nextPushAtMs cleanly
+    await service.updateGroupConfig('group-realign', {
+      dailyProblem: {
+        enabled: true,
+        pushTime: '09:00',
+        mode: 'oj-search',
+        source: 'codeforces',
+        tags: ['dp'],
+        ratingMin: 1400,
+        ratingMax: 1900,
+        includeBrief: false,
+      },
+    })
+    const tr1 = await service.scheduler.tick(Date.parse('2026-12-19T09:00:00+08:00'))
+    expect(tr1.dailyProblemsSent).toBe(1)
+    const morningProb = service.store.getLatestDailyProblem('group-realign')!
+    expect(morningProb.problem.problemId).toBe('CF1900C')
+
+    // At Dec 19 14:00, admin moves pushTime from 09:00 -> 20:00
+    await service.updateGroupConfig(
+      'group-realign',
+      { dailyProblem: { pushTime: '20:00' } },
+      { nowMs: Date.parse('2026-12-19T14:00:00+08:00') },
+    )
+    // Dec 19 15:00 & Dec 20 10:00 (before new Dec 20 20:00 push) both keep morningProb
+    const realignCheck1 = await service.generateDailyProblemForGroup('group-realign', {
+      nowMs: Date.parse('2026-12-19T15:00:00+08:00'),
+    })
+    expect(realignCheck1.isCachedToday).toBe(true)
+    expect(realignCheck1.record.problem.problemId).toBe('CF1900C')
+
+    // Dec 19 20:00 does NOT double-push on the same day
+    const trSameDay = await service.scheduler.tick(Date.parse('2026-12-19T20:00:00+08:00'))
+    expect(trSameDay.dailyProblemsSent).toBe(0)
+
+    const realignCheck2 = await service.generateDailyProblemForGroup('group-realign', {
+      nowMs: Date.parse('2026-12-20T10:00:00+08:00'),
+    })
+    expect(realignCheck2.isCachedToday).toBe(true)
+    expect(realignCheck2.record.problem.problemId).toBe('CF1900C')
+
+    // Dec 20 20:00 pushes the next problem cleanly
+    const trNextDay = await service.scheduler.tick(Date.parse('2026-12-20T20:00:00+08:00'))
+    expect(trNextDay.dailyProblemsSent).toBe(1)
+    expect(service.store.getLatestDailyProblem('group-realign')?.problem.problemId).toBe('CF1901D')
+    await service.updateGroupConfig('group-realign', { dailyProblem: { enabled: false } })
+
+    // 4. Late-night 23:50 pushTime grace window wraps safely across midnight
+    await service.updateGroupConfig('group-midnight', {
+      dailyProblem: {
+        enabled: true,
+        pushTime: '23:50',
+        mode: 'oj-search',
+        source: 'codeforces',
+        tags: ['dp'],
+        ratingMin: 1400,
+        ratingMax: 1900,
+        includeBrief: false,
+      },
+    })
+    const tmCatchup = await service.scheduler.tick(Date.parse('2026-12-19T00:05:00+08:00'))
+    expect(tmCatchup.dailyProblemsSent).toBe(1)
+    const lateProb = service.store.getLatestDailyProblem('group-midnight')!
+    expect(lateProb.cycleKey).toBe('2026-12-18@23:50')
+    expect(lateProb.nextPushAtMs).toBe(Date.parse('2026-12-19T23:50:00+08:00'))
+
+    // Next night at 23:50 pushes a fresh cycle!
+    const tmNext = await service.scheduler.tick(Date.parse('2026-12-19T23:50:00+08:00'))
+    expect(tmNext.dailyProblemsSent).toBe(1)
+    expect(service.store.getLatestDailyProblem('group-midnight')?.cycleKey).toBe('2026-12-19@23:50')
+
+    // 5. Legacy v0.1.1 daily-history record (missing cycleKey/cycleStartAtMs/nextPushAtMs) works seamlessly
+    await service.updateGroupConfig('group-legacy', {
+      dailyProblem: { enabled: true, pushTime: '20:00', source: 'codeforces', tags: ['dp'], includeBrief: false },
+    })
+    await service.store.recordDailyProblem('group-legacy', {
+      dateKey: '2026-12-18',
+      pushedAtMs: Date.parse('2026-12-18T20:00:15+08:00'),
+      mode: 'oj-search',
+      problem: {
+        key: 'codeforces:1900c',
+        platform: 'codeforces',
+        problemId: 'CF1900C',
+        title: "Anji's Binary Tree",
+        url: 'https://codeforces.com/problemset/problem/1900/C',
+        tags: ['dp'],
+      },
+    })
+    const legacyActive = service.store.getCurrentDailyProblem('group-legacy', {
+      nowMs: Date.parse('2026-12-19T10:00:00+08:00'),
+    })
+    expect(legacyActive?.problem.problemId).toBe('CF1900C')
+    const legacyExpired = service.store.getCurrentDailyProblem('group-legacy', {
+      nowMs: Date.parse('2026-12-19T20:00:00+08:00'),
+      deferToPendingScheduledPush: false,
+    })
+    expect(legacyExpired).toBeUndefined()
+
+    await service.dispose()
     harness.disposeAll()
   })
 })

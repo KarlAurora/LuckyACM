@@ -39,7 +39,7 @@ import type {
 import { CommandRateLimiter, SingleflightMap } from './utils/concurrency.js'
 import { AcmHttpClient } from './utils/http.js'
 import { asPlainMessage, formatErrorMessage, truncateText } from './utils/text.js'
-import { getZonedDateParts } from './utils/time.js'
+import { getDailyPushCycle, getZonedDateParts } from './utils/time.js'
 
 const SCHEDULER_INTERVAL_MS = 60_000
 const BOT_STATUS_ONLINE = 1
@@ -335,41 +335,56 @@ export class LuckyAcmService extends Service {
 
   /**
    * Singleflight-coordinated daily problem generator shared between the minute scheduler and
-   * interactive group commands so concurrent callers never pin conflicting problems on the same day.
+   * interactive group commands so concurrent callers never pin conflicting problems in the same push cycle.
    */
   async getOrGenerateDailyRecord(
     group: GroupAcmSettings,
-    dateKey: string,
+    _cycleKeyOrDateKey: string,
     nowMs = Date.now(),
   ): Promise<{ record: DailyProblemRecord; isNewlyGenerated: boolean }> {
-    const existing = this.store.getDailyProblemByDate(group.groupId, dateKey)
+    const timeZone = this._config.timezone
+    const cycle = getDailyPushCycle(nowMs, group.dailyProblem.pushTime, timeZone)
+    const existing = this.store.getCurrentDailyProblem(group.groupId, {
+      nowMs,
+      pushTime: group.dailyProblem.pushTime,
+      timeZone,
+      deferToPendingScheduledPush: false,
+    })
     if (existing) {
       return { record: existing, isNewlyGenerated: false }
     }
-    return this.dailyInFlight.run(`daily:${group.groupId}:${dateKey}`, async () => {
-      const rechecked = this.store.getDailyProblemByDate(group.groupId, dateKey)
+    const result = await this.dailyInFlight.run(`daily:${group.groupId}:${cycle.cycleKey}`, async () => {
+      const rechecked = this.store.getCurrentDailyProblem(group.groupId, {
+        nowMs,
+        pushTime: group.dailyProblem.pushTime,
+        timeZone,
+        deferToPendingScheduledPush: false,
+      })
       if (rechecked) {
-        return { record: rechecked, isNewlyGenerated: false }
+        return { record: rechecked, isCachedToday: true, isNewlyGenerated: false }
       }
       const history = this.store.getDailyHistory(group.groupId)
       const record = await this.daily.generateForGroup(group.dailyProblem, history, {
         useAiSummary: this._config.dailyProblem.useAiProblemSummary,
         hideTags: this.resolveDailyHideTags(group.dailyProblem),
         maxStatementChars: this._config.judge.maxStatementChars,
-        timeZone: this._config.timezone,
+        timeZone,
         nowMs,
+        cycle,
       })
-      return { record, isNewlyGenerated: true }
+      return { record, isCachedToday: false, isNewlyGenerated: true }
     })
+    return { record: result.record, isNewlyGenerated: result.isNewlyGenerated }
   }
 
   /** Updates a group's configuration structurally and persists it. */
   async updateGroupConfig(
     groupId: string,
     patch: GroupConfigPatch,
+    options: { nowMs?: number } = {},
   ): Promise<{ group: GroupAcmSettings; changes: string[] }> {
     await this.waitUntilReady()
-    return this.store.patchGroup(groupId, patch)
+    return this.store.patchGroup(groupId, patch, options)
   }
 
   /** Uses the attached AI plugin to interpret natural-language group config instructions and apply them. */
@@ -458,8 +473,9 @@ export class LuckyAcmService extends Service {
   }
 
   /**
-   * Returns today's pinned daily problem for a group (generating & pinning it on the first call
-   * of the day, unless `forceRegenerate` is true). Optionally pushes it to the QQ group.
+   * Returns the active push-cycle daily problem for a group (fixed from this scheduled push until
+   * the next scheduled push, rather than resetting at midnight, unless `forceRegenerate` is true).
+   * Optionally pushes it to the QQ group.
    */
   async generateDailyProblemForGroup(
     groupId: string,
@@ -481,49 +497,124 @@ export class LuckyAcmService extends Service {
       persist: options.recordHistory !== false && groupId !== 'preview',
     })
     const nowMs = options.nowMs ?? Date.now()
-    const todayKey = getZonedDateParts(nowMs, this._config.timezone).dateKey
+    const timeZone = this._config.timezone
+    const cycle = getDailyPushCycle(nowMs, group.dailyProblem.pushTime, timeZone)
     const shouldPersist = options.recordHistory ?? true
+    const deferToPendingScheduledPush =
+      !options.push && !options.markScheduledPush && !options.forceRegenerate
+
+    // Fast path: return the currently active push-cycle problem immediately without awaiting
+    // or scooping an in-flight scheduled push for the upcoming cycle.
+    if (!options.forceRegenerate) {
+      const fastExisting = this.store.getCurrentDailyProblem(groupId, {
+        nowMs,
+        pushTime: group.dailyProblem.pushTime,
+        timeZone,
+        deferToPendingScheduledPush,
+      })
+      if (fastExisting) {
+        const message = this.daily.formatDailyProblemMessage(fastExisting, group.dailyProblem, {
+          isCachedToday: true,
+          hideTags: this.resolveDailyHideTags(group.dailyProblem),
+          timeZone,
+        })
+        let sent = false
+        if (options.push) {
+          sent = await this.sendGroupMessage(groupId, message, options.botSid ?? group.botSid)
+          if (options.markScheduledPush && sent) {
+            await this.store.markDailyScheduledSent(groupId, fastExisting.dateKey, fastExisting.cycleKey)
+          }
+        }
+        return { record: fastExisting, message, sent, isCachedToday: true }
+      }
+    }
 
     const flightKey = options.forceRegenerate
-      ? `daily-reroll:${groupId}:${todayKey}`
-      : `daily:${groupId}:${todayKey}`
+      ? `daily-reroll:${groupId}:${cycle.cycleKey}`
+      : `daily:${groupId}:${cycle.cycleKey}`
 
     const { record, isCachedToday } = await this.dailyInFlight.run(flightKey, async () => {
-      const existingToday = this.store.getDailyProblemByDate(groupId, todayKey)
-      if (existingToday && !options.forceRegenerate) {
-        return { record: existingToday, isCachedToday: true }
+      const existingCurrent = this.store.getCurrentDailyProblem(groupId, {
+        nowMs,
+        pushTime: group.dailyProblem.pushTime,
+        timeZone,
+        deferToPendingScheduledPush,
+      })
+      if (existingCurrent && !options.forceRegenerate) {
+        return { record: existingCurrent, isCachedToday: true, isNewlyGenerated: false }
       }
+
+      // When rerolling an active record whose window was realigned after a pushTime change,
+      // keep that active window intact so the next scheduled push boundary stays accurate.
+      let targetCycle = cycle
+      if (options.forceRegenerate && existingCurrent) {
+        const existingWin = this.store.resolveRecordWindow(
+          existingCurrent,
+          group.dailyProblem.pushTime,
+          timeZone,
+        )
+        if (nowMs >= existingWin.startAtMs && nowMs < existingWin.nextPushAtMs) {
+          targetCycle = {
+            dateKey: existingCurrent.dateKey,
+            cycleKey: existingWin.cycleKey,
+            pushTime: existingCurrent.pushTime || group.dailyProblem.pushTime,
+            startAtMs: existingWin.startAtMs,
+            nextPushAtMs: existingWin.nextPushAtMs,
+            nextPushDateKey: getZonedDateParts(existingWin.nextPushAtMs, timeZone).dateKey,
+          }
+        }
+      }
+
       const history = this.store.getDailyHistory(groupId)
       const generated = await this.daily.generateForGroup(group.dailyProblem, history, {
         modeOverride: options.modeOverride,
-        extraExcludeKeys: existingToday ? [existingToday.problem.key] : [],
-        extraExcludeLabels: existingToday
-          ? [`${existingToday.problem.problemId} (${existingToday.problem.title})`]
+        extraExcludeKeys: existingCurrent ? [existingCurrent.problem.key] : [],
+        extraExcludeLabels: existingCurrent
+          ? [`${existingCurrent.problem.problemId} (${existingCurrent.problem.title})`]
           : [],
         useAiSummary: this._config.dailyProblem.useAiProblemSummary,
         hideTags: this.resolveDailyHideTags(group.dailyProblem),
         maxStatementChars: this._config.judge.maxStatementChars,
-        timeZone: this._config.timezone,
+        timeZone,
         nowMs,
+        cycle: targetCycle,
       })
       if (shouldPersist) {
         await this.store.recordDailyProblem(groupId, generated, {
           markScheduledPush: Boolean(options.markScheduledPush && !options.push),
+          replaceCurrent: Boolean(options.forceRegenerate && existingCurrent),
         })
       }
-      return { record: generated, isCachedToday: false }
+      return { record: generated, isCachedToday: false, isNewlyGenerated: true }
     })
+
+    // If this call joined an in-flight scheduler generation that has not yet persisted the record,
+    // persist it now (without marking scheduled push) so subsequent interactive reads stay consistent.
+    if (shouldPersist && !isCachedToday) {
+      const persisted = this.store.getCurrentDailyProblem(groupId, {
+        nowMs,
+        pushTime: group.dailyProblem.pushTime,
+        timeZone,
+        deferToPendingScheduledPush: false,
+      })
+      if (!persisted) {
+        await this.store.recordDailyProblem(groupId, record, {
+          markScheduledPush: Boolean(options.markScheduledPush && !options.push),
+        })
+      }
+    }
 
     const message = this.daily.formatDailyProblemMessage(record, group.dailyProblem, {
       isCachedToday,
       hideTags: this.resolveDailyHideTags(group.dailyProblem),
+      timeZone,
     })
 
     let sent = false
     if (options.push) {
       sent = await this.sendGroupMessage(groupId, message, options.botSid ?? group.botSid)
       if (options.markScheduledPush && sent) {
-        await this.store.markDailyScheduledSent(groupId, todayKey)
+        await this.store.markDailyScheduledSent(groupId, record.dateKey, record.cycleKey)
       }
     }
 
@@ -641,10 +732,11 @@ export class LuckyAcmService extends Service {
 
     let problem: OjProblem
     if (/^(?:daily|today|每日一题|今日一题)$/i.test(trimmed)) {
-      const todayKey = getZonedDateParts(Date.now(), this._config.timezone).dateKey
       const latest =
-        this.store.getDailyProblemByDate(groupId, todayKey) ??
-        this.store.getLatestDailyProblem(groupId)
+        this.store.getCurrentDailyProblem(groupId, {
+          nowMs: Date.now(),
+          deferToPendingScheduledPush: true,
+        }) ?? this.store.getLatestDailyProblem(groupId)
       if (!latest) {
         throw new Error('本群还没有推送过每日一题，请先发送「每日一题」或直接指定题号（如 CF1900C、P1001、abc300_d）。')
       }

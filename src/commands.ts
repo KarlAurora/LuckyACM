@@ -404,8 +404,8 @@ function buildHelpMessage(cmd: string): string {
     `• 外榜 / ${cmd}.board [top数量 | 列表 | 搜索关键词]`,
     `• 查榜 <队名/学校/选手> [-c 赛事路径或关键词] [-o 仅正式队]`,
     `• 绑定外榜 <XCPCIO路径或链接 | clear> — 为本群固定赛事外榜`,
-    `3️⃣ 每日一题（当日固定）与随机推题（Tag / AI 自然语言）`,
-    `• 每日一题 [status | history | on | off | 换题] — 当日固定同一题，重复查询结果一致`,
+    `3️⃣ 每日一题（按推送周期固定）与随机推题（Tag / AI 自然语言）`,
+    `• 每日一题 [status | history | on | off | 换题] — 本次推送至下次推送固定同一题，推送前不会提前抽新题`,
     `• 随机推题 [标签/难度 或 自然语言描述] [-s cf|luogu|atcoder] [-t 标签] [-r 1600-1900] [--ai | --oj]`,
     `  示例：随机推题 dp 图论 1600-1900 / 随机推题 一道适合区域赛银牌的反悔贪心思维题`,
     `• 配置每日一题 <自然语言要求> — 调用 AI 插件通过群聊直接修改本群配置`,
@@ -764,14 +764,14 @@ export function registerAcmCommands(
       }),
   )
 
-  // 3a. Daily problem command (pinned per calendar day per group)
+  // 3a. Daily problem command (pinned per push-to-push cycle per group)
   addCmd(
     ctx
-      .command(`${prefix}.daily [action:text]`, '获取今日固定每日一题、查看配置、换题或开关定时推送')
+      .command(`${prefix}.daily [action:text]`, '获取当前推送周期每日一题、查看配置、换题或开关定时推送')
       .alias('每日一题', '今日一题')
       .option('ai', '--ai 首次生成或换题时使用 AI 插件出题')
       .option('oj', '--oj 首次生成或换题时从在线 OJ 题库随机搜题')
-      .option('refresh', '-r 强制重新抽取并替换今日每日一题（管理员）')
+      .option('refresh', '-r 强制重新抽取并替换当前周期的每日一题（管理员）')
       .action(async ({ session, options }, rawAction) => {
         await service.waitUntilReady()
         const action = typeof rawAction === 'string' ? stripSatoriMarkup(rawAction) : ''
@@ -793,8 +793,9 @@ export function registerAcmCommands(
           }
           const lines = ['📚 本群近期每日一题记录：']
           history.forEach((rec, i) => {
+            const label = rec.pushTime ? `${rec.dateKey} ${rec.pushTime}` : rec.dateKey
             lines.push(
-              `${i + 1}. [${rec.dateKey}] ${rec.problem.problemId} - ${rec.problem.title} (${rec.mode === 'ai-generate' ? 'AI' : 'OJ'})`,
+              `${i + 1}. [${label}] ${rec.problem.problemId} - ${rec.problem.title} (${rec.mode === 'ai-generate' ? 'AI' : 'OJ'})`,
             )
           })
           return asPlainMessage(lines.join('\n'))
@@ -837,7 +838,7 @@ export function registerAcmCommands(
           !(await hasGroupAdminPermission(ctx, session, service.logger))
         ) {
           return asPlainMessage(
-            '重新抽取并替换今日每日一题需要群管理员权限（或机器人主人）；如需额外随机刷题请使用「随机推题」。',
+            '重新抽取并替换当前周期每日一题需要群管理员权限（或机器人主人）；如需额外随机刷题请使用「随机推题」。',
           )
         }
 
@@ -850,8 +851,12 @@ export function registerAcmCommands(
                 ? 'oj-search'
                 : undefined
           const effectiveMode = modeOverride ?? group.dailyProblem.mode
-          const willCallAi =
-            effectiveMode === 'ai-generate' && (forceRegenerate || !service.store.getLatestDailyProblem(groupId))
+          const hasActiveDaily = Boolean(
+            service.store.getCurrentDailyProblem(groupId, {
+              deferToPendingScheduledPush: true,
+            }),
+          )
+          const willCallAi = effectiveMode === 'ai-generate' && (forceRegenerate || !hasActiveDaily)
           const runDaily = () =>
             service.generateDailyProblemForGroup(groupId, {
               modeOverride,

@@ -151,7 +151,16 @@ export type DailyProblemSource = 'codeforces' | 'luogu' | 'atcoder' | 'any'
 export type TagMatchMode = 'any' | 'all'
 
 export interface DailyProblemRecord {
+  /** Local date (`YYYY-MM-DD`) on which this push cycle began (kept as `dateKey` for backward compatibility). */
   dateKey: string
+  /** Canonical push-cycle identifier (`YYYY-MM-DD@HH:MM`), representing one push-to-push day. */
+  cycleKey?: string
+  /** Epoch ms when this push cycle started (current push boundary). */
+  cycleStartAtMs?: number
+  /** Epoch ms when the next scheduled push starts (end of this cycle). */
+  nextPushAtMs?: number
+  /** Normalized `HH:MM` push time active for this cycle. */
+  pushTime?: string
   pushedAtMs: number
   mode: DailyProblemMode
   problem: OjProblem
@@ -257,7 +266,10 @@ export interface GroupDailyProblemConfig {
   includeBrief: boolean
   /** Optional per-group override for hiding problem tags in daily & random pick messages (`undefined` inherits global plugin setting). */
   hideTags?: boolean
+  /** Cycle start date (`YYYY-MM-DD`) of the last scheduled push. */
   lastPushedDate?: string
+  /** Canonical cycle key (`YYYY-MM-DD@HH:MM`) of the last scheduled push. */
+  lastPushedCycleKey?: string
 }
 
 export interface GroupAcmSettings {

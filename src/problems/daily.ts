@@ -16,7 +16,11 @@ import type {
   TagMatchMode,
 } from '../types.js'
 import { formatErrorMessage } from '../utils/text.js'
-import { getZonedDateParts } from '../utils/time.js'
+import {
+  formatDailyCycleRange,
+  getDailyPushCycle,
+  type DailyPushCycle,
+} from '../utils/time.js'
 import type { OjProblemService } from './fetcher.js'
 import { isKnownAlgorithmTag } from './tags.js'
 
@@ -276,7 +280,7 @@ export class DailyProblemEngine {
     }
   }
 
-  /** Generates a daily problem candidate for a group (caller pins it per `dateKey`). */
+  /** Generates a daily problem candidate for a group (caller pins it per push-to-push cycle). */
   async generateForGroup(
     dailyConfig: GroupDailyProblemConfig,
     recentHistory: DailyProblemRecord[],
@@ -289,10 +293,13 @@ export class DailyProblemEngine {
       maxStatementChars?: number
       timeZone?: string
       nowMs?: number
+      cycle?: DailyPushCycle
     } = {},
   ): Promise<DailyProblemRecord> {
     const nowMs = options.nowMs ?? Date.now()
-    const dateKey = getZonedDateParts(nowMs, options.timeZone ?? 'Asia/Shanghai').dateKey
+    const timeZone = options.timeZone ?? 'Asia/Shanghai'
+    const cycle = options.cycle ?? getDailyPushCycle(nowMs, dailyConfig.pushTime, timeZone)
+    const dateKey = cycle.dateKey
     const mode = options.modeOverride ?? dailyConfig.mode
     const useAiSummary = options.useAiSummary ?? true
     const hideTags = options.hideTags ?? dailyConfig.hideTags ?? false
@@ -314,6 +321,10 @@ export class DailyProblemEngine {
       )
       return {
         dateKey,
+        cycleKey: cycle.cycleKey,
+        cycleStartAtMs: cycle.startAtMs,
+        nextPushAtMs: cycle.nextPushAtMs,
+        pushTime: cycle.pushTime,
         pushedAtMs: nowMs,
         mode: 'ai-generate',
         problem: generated.problem,
@@ -355,6 +366,10 @@ export class DailyProblemEngine {
 
     return {
       dateKey,
+      cycleKey: cycle.cycleKey,
+      cycleStartAtMs: cycle.startAtMs,
+      nextPushAtMs: cycle.nextPushAtMs,
+      pushTime: cycle.pushTime,
       pushedAtMs: nowMs,
       mode: 'oj-search',
       problem: enriched.problem,
@@ -446,11 +461,11 @@ export class DailyProblemEngine {
     }
   }
 
-  /** Formats today's pinned daily problem message for QQ groups. */
+  /** Formats the active push-cycle daily problem message for QQ groups. */
   formatDailyProblemMessage(
     record: DailyProblemRecord,
     dailyConfig?: GroupDailyProblemConfig,
-    options: { isCachedToday?: boolean; hideTags?: boolean } = {},
+    options: { isCachedToday?: boolean; hideTags?: boolean; timeZone?: string } = {},
   ): string {
     const p = record.problem
     const hideTags = options.hideTags ?? dailyConfig?.hideTags ?? false
@@ -458,10 +473,20 @@ export class DailyProblemEngine {
       record.mode === 'ai-generate'
         ? `🤖 AI 定制出题${record.verified ? '（已核验原题）' : ''}`
         : `📚 OJ 题库随机（${p.platform.toUpperCase()}）`
-    const fixedSuffix = options.isCachedToday ? ' · 今日固定题目' : ''
+    const cycleLabel =
+      typeof record.cycleStartAtMs === 'number' &&
+      typeof record.nextPushAtMs === 'number' &&
+      record.nextPushAtMs > record.cycleStartAtMs
+        ? formatDailyCycleRange(
+            record.cycleStartAtMs,
+            record.nextPushAtMs,
+            options.timeZone ?? 'Asia/Shanghai',
+          )
+        : record.dateKey
+    const fixedSuffix = options.isCachedToday ? ' · 当前周期固定' : ''
 
     const lines: string[] = [
-      `🎯 今日每日一题（${record.dateKey}${fixedSuffix}）`,
+      `🎯 每日一题（${cycleLabel}${fixedSuffix}）`,
       `方式：${modeBadge}`,
       `题目：${p.problemId} - ${p.title}`,
     ]

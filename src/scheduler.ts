@@ -11,11 +11,17 @@ import type {
 } from './types.js'
 import { runWithConcurrency } from './utils/concurrency.js'
 import { formatErrorMessage } from './utils/text.js'
-import { getZonedDateParts, isSameZonedDay, isWithinDailyScheduleWindow } from './utils/time.js'
+import {
+  DAILY_PROBLEM_GRACE_MINUTES,
+  getDailyPushCycle,
+  getZonedDateParts,
+  isSameZonedDay,
+  isWithinDailyScheduleWindow,
+  type DailyPushCycle,
+} from './utils/time.js'
 
 const DAILY_PROBLEM_CONCURRENCY = 3
 const CONTEST_GRACE_MINUTES = 15
-const DAILY_PROBLEM_GRACE_MINUTES = 30
 
 export interface SchedulerDeliverer {
   sendGroupMessage(groupId: string, text: string, preferredBotSid?: string): Promise<boolean>
@@ -79,7 +85,7 @@ export class AcmScheduler {
       // Phase 1: Collect the union of contest platforms needed in this tick and fetch ONCE
       const neededPlatforms = new Set<ContestPlatform>()
       const contestCandidateGroups: GroupAcmSettings[] = []
-      const dailyProblemDueGroups: GroupAcmSettings[] = []
+      const dailyProblemDueGroups: Array<{ group: GroupAcmSettings; cycle: DailyPushCycle }> = []
 
       for (const group of groups) {
         const cr = group.contestReminder
@@ -94,12 +100,16 @@ export class AcmScheduler {
         }
 
         const dp = group.dailyProblem
-        if (
-          dp.enabled &&
-          dp.lastPushedDate !== zoned.dateKey &&
-          isWithinDailyScheduleWindow(zoned.hm, dp.pushTime, DAILY_PROBLEM_GRACE_MINUTES)
-        ) {
-          dailyProblemDueGroups.push(group)
+        if (dp.enabled) {
+          const cycle = getDailyPushCycle(nowMs, dp.pushTime, cfg.timezone)
+          const elapsedMs = nowMs - cycle.startAtMs
+          if (
+            dp.lastPushedDate !== cycle.dateKey &&
+            elapsedMs >= 0 &&
+            elapsedMs <= DAILY_PROBLEM_GRACE_MINUTES * 60_000
+          ) {
+            dailyProblemDueGroups.push({ group, cycle })
+          }
         }
       }
 
@@ -130,8 +140,8 @@ export class AcmScheduler {
 
       // Phase 2: Process slower daily-problem pushes with bounded concurrency
       if (dailyProblemDueGroups.length > 0) {
-        await runWithConcurrency(dailyProblemDueGroups, DAILY_PROBLEM_CONCURRENCY, async (group) => {
-          await this.processDailyProblem(group, zoned.dateKey, nowMs, summary)
+        await runWithConcurrency(dailyProblemDueGroups, DAILY_PROBLEM_CONCURRENCY, async ({ group, cycle }) => {
+          await this.processDailyProblem(group, cycle, nowMs, summary)
         })
       }
     } finally {
@@ -220,13 +230,13 @@ export class AcmScheduler {
 
   private async processDailyProblem(
     group: GroupAcmSettings,
-    dateKey: string,
+    cycle: DailyPushCycle,
     nowMs: number,
     summary: SchedulerTickSummary,
   ): Promise<void> {
     const dp = group.dailyProblem
     if (!dp.enabled) return
-    if (dp.lastPushedDate === dateKey) return
+    if (dp.lastPushedDate === cycle.dateKey) return
 
     const cfg = this.getConfig()
     const hideTags = dp.hideTags ?? cfg.dailyProblem.hideTags
@@ -235,11 +245,16 @@ export class AcmScheduler {
       let isNewlyGenerated = false
 
       if (this.deliverer.getOrGenerateDailyRecord) {
-        const res = await this.deliverer.getOrGenerateDailyRecord(group, dateKey, nowMs)
+        const res = await this.deliverer.getOrGenerateDailyRecord(group, cycle.cycleKey, nowMs)
         record = res.record
         isNewlyGenerated = res.isNewlyGenerated
       } else {
-        const existing = this.store.getDailyProblemByDate(group.groupId, dateKey)
+        const existing = this.store.getCurrentDailyProblem(group.groupId, {
+          nowMs,
+          pushTime: dp.pushTime,
+          timeZone: cfg.timezone,
+          deferToPendingScheduledPush: false,
+        })
         if (existing) {
           record = existing
         } else {
@@ -250,22 +265,26 @@ export class AcmScheduler {
             maxStatementChars: cfg.judge.maxStatementChars,
             timeZone: cfg.timezone,
             nowMs,
+            cycle,
           })
           isNewlyGenerated = true
         }
       }
 
-      const message = this.dailyEngine.formatDailyProblemMessage(record, dp, { hideTags })
+      const message = this.dailyEngine.formatDailyProblemMessage(record, dp, {
+        hideTags,
+        timeZone: cfg.timezone,
+      })
       const sent = await this.deliverer.sendGroupMessage(group.groupId, message, group.botSid)
       if (sent) {
         if (isNewlyGenerated) {
           await this.store.recordDailyProblem(group.groupId, record, { markScheduledPush: true })
         } else {
-          await this.store.markDailyScheduledSent(group.groupId, dateKey)
+          await this.store.markDailyScheduledSent(group.groupId, cycle.dateKey, cycle.cycleKey)
         }
         summary.dailyProblemsSent += 1
         this.logger?.info(
-          `已向群 ${group.groupId} 推送今日每日一题：${record.problem.problemId} (${record.mode})`,
+          `已向群 ${group.groupId} 推送本周期每日一题（${record.cycleKey ?? record.dateKey}）：${record.problem.problemId} (${record.mode})`,
         )
       }
     } catch (err) {

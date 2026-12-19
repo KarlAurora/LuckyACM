@@ -209,3 +209,193 @@ export function isSameZonedDay(epochSec: number, nowMs: number, timeZone = 'Asia
   const today = getZonedDateParts(nowMs, timeZone).dateKey
   return eventDay === today
 }
+
+/** Grace window (minutes) during which a due daily problem push may still fire after `pushTime`. */
+export const DAILY_PROBLEM_GRACE_MINUTES = 30
+
+export interface DailyPushCycle {
+  /** Local calendar date (`YYYY-MM-DD`) on which this push-to-push cycle began. */
+  dateKey: string
+  /** Canonical push-cycle identifier (`YYYY-MM-DD@HH:MM`). */
+  cycleKey: string
+  /** Normalized `HH:MM` push boundary used to calculate this cycle. */
+  pushTime: string
+  /** Epoch ms when this push cycle started (`dateKey` at `pushTime` in `timeZone`). */
+  startAtMs: number
+  /** Epoch ms when the next push cycle starts (`nextPushDateKey` at `pushTime` in `timeZone`). */
+  nextPushAtMs: number
+  /** Local calendar date (`YYYY-MM-DD`) of the next push boundary. */
+  nextPushDateKey: string
+}
+
+function addDaysToYmd(
+  year: number,
+  month: number,
+  day: number,
+  deltaDays: number,
+): { year: number; month: number; day: number } {
+  const d = new Date(Date.UTC(year, month - 1, day + deltaDays))
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+  }
+}
+
+function formatYmd(year: number, month: number, day: number): string {
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+/** Adds `deltaDays` (positive or negative) to a `YYYY-MM-DD` date key cleanly across month/year/leap boundaries. */
+export function addDaysToDateKey(dateKey: string, deltaDays: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim())
+  if (!match) return dateKey
+  const next = addDaysToYmd(Number(match[1]), Number(match[2]), Number(match[3]), deltaDays)
+  return formatYmd(next.year, next.month, next.day)
+}
+
+/**
+ * Converts a local wall-clock `(year, month, day, hour, minute)` in an IANA `timeZone`
+ * into UTC epoch milliseconds (exact for both fixed-offset and DST timezones).
+ */
+export function zonedDateTimeToEpochMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone = 'Asia/Shanghai',
+): number {
+  const tz = resolveSafeTimeZone(timeZone)
+  const targetUtcAsLocal = Date.UTC(year, month - 1, day, hour, minute, 0, 0)
+  let guess = targetUtcAsLocal
+  for (let i = 0; i < 4; i++) {
+    const p = getZonedDateParts(guess, tz)
+    const guessAsLocal = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, 0)
+    const diff = targetUtcAsLocal - guessAsLocal
+    if (diff === 0) break
+    guess += diff
+  }
+  return guess
+}
+
+/** Converts a local `YYYY-MM-DD` date key and `HH:MM` push time in `timeZone` into UTC epoch milliseconds. */
+export function getZonedDateTimeMs(
+  dateKey: string,
+  hm: string,
+  timeZone = 'Asia/Shanghai',
+): number | null {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim())
+  const mins = parseHmToMinutes(hm)
+  if (!dateMatch || mins === null) return null
+  const hour = Math.floor(mins / 60)
+  const minute = mins % 60
+  return zonedDateTimeToEpochMs(
+    Number(dateMatch[1]),
+    Number(dateMatch[2]),
+    Number(dateMatch[3]),
+    hour,
+    minute,
+    timeZone,
+  )
+}
+
+/**
+ * Computes the active push-to-push daily cycle `[startAtMs, nextPushAtMs)` containing `nowMs`.
+ *
+ * A "daily problem day" runs from this scheduled push (`pushTime`) until the next day's `pushTime`:
+ * - If local clock at `nowMs` is at or after `pushTime`, the cycle started today at `pushTime` and
+ *   runs until tomorrow at `pushTime`.
+ * - If local clock at `nowMs` is before `pushTime`, today's push has not happened yet, so the active
+ *   cycle started yesterday at `pushTime` and runs until today at `pushTime`.
+ */
+export function getDailyPushCycle(
+  nowMs: number,
+  pushTime: string,
+  timeZone = 'Asia/Shanghai',
+): DailyPushCycle {
+  const tz = resolveSafeTimeZone(timeZone)
+  const normalizedPushTime = normalizePushTime(pushTime) ?? '09:00'
+  const pushMinutes = parseHmToMinutes(normalizedPushTime) ?? 9 * 60
+  const pushHour = Math.floor(pushMinutes / 60)
+  const pushMin = pushMinutes % 60
+
+  const zoned = getZonedDateParts(nowMs, tz)
+  const currentMinutes = zoned.hour * 60 + zoned.minute
+
+  let startYmd =
+    currentMinutes >= pushMinutes
+      ? { year: zoned.year, month: zoned.month, day: zoned.day }
+      : addDaysToYmd(zoned.year, zoned.month, zoned.day, -1)
+  let endYmd = addDaysToYmd(startYmd.year, startYmd.month, startYmd.day, 1)
+
+  let startAtMs = zonedDateTimeToEpochMs(
+    startYmd.year,
+    startYmd.month,
+    startYmd.day,
+    pushHour,
+    pushMin,
+    tz,
+  )
+  let nextPushAtMs = zonedDateTimeToEpochMs(
+    endYmd.year,
+    endYmd.month,
+    endYmd.day,
+    pushHour,
+    pushMin,
+    tz,
+  )
+
+  // Safety guard around DST spring-forward transitions when wall-clock hour shifts slightly
+  if (nowMs < startAtMs) {
+    endYmd = startYmd
+    startYmd = addDaysToYmd(startYmd.year, startYmd.month, startYmd.day, -1)
+    nextPushAtMs = startAtMs
+    startAtMs = zonedDateTimeToEpochMs(
+      startYmd.year,
+      startYmd.month,
+      startYmd.day,
+      pushHour,
+      pushMin,
+      tz,
+    )
+  } else if (nowMs >= nextPushAtMs) {
+    startYmd = endYmd
+    endYmd = addDaysToYmd(endYmd.year, endYmd.month, endYmd.day, 1)
+    startAtMs = nextPushAtMs
+    nextPushAtMs = zonedDateTimeToEpochMs(
+      endYmd.year,
+      endYmd.month,
+      endYmd.day,
+      pushHour,
+      pushMin,
+      tz,
+    )
+  }
+
+  const dateKey = formatYmd(startYmd.year, startYmd.month, startYmd.day)
+  const nextPushDateKey = formatYmd(endYmd.year, endYmd.month, endYmd.day)
+  return {
+    dateKey,
+    cycleKey: `${dateKey}@${normalizedPushTime}`,
+    pushTime: normalizedPushTime,
+    startAtMs,
+    nextPushAtMs,
+    nextPushDateKey,
+  }
+}
+
+/** Formats a push-to-push daily cycle window as `YYYY-MM-DD HH:MM ~ MM-DD HH:MM` (or includes end year across year-end). */
+export function formatDailyCycleRange(
+  startAtMs: number,
+  nextPushAtMs: number,
+  timeZone = 'Asia/Shanghai',
+): string {
+  const start = getZonedDateParts(startAtMs, timeZone)
+  const end = getZonedDateParts(nextPushAtMs, timeZone)
+  if (start.year === end.year) {
+    const endMd = `${String(end.month).padStart(2, '0')}-${String(end.day).padStart(2, '0')}`
+    return `${start.dateKey} ${start.hm} ~ ${endMd} ${end.hm}`
+  }
+  return `${start.dateKey} ${start.hm} ~ ${end.dateKey} ${end.hm}`
+}

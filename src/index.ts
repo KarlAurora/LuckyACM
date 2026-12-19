@@ -25,6 +25,12 @@ export { ProblemSummarizer, buildStructuredFallbackSummary } from './ai/problem-
 export { judgeSolutionApproach, generateProgressiveHint } from './ai/solution-judge.js'
 export { hasCustomDomainPermission, hasGroupAdminPermission } from './commands.js'
 export { CommandRateLimiter, LruCache, SingleflightMap } from './utils/concurrency.js'
+export {
+  DAILY_PROBLEM_GRACE_MINUTES,
+  formatDailyCycleRange,
+  getDailyPushCycle,
+  type DailyPushCycle,
+} from './utils/time.js'
 export { AcmScheduler } from './scheduler.js'
 export { AcmStateStore, STATE_SCHEMA_VERSION } from './state/store.js'
 export { createWebUIApiHandler, WEBUI_API_PREFIX } from './webui-api.js'
