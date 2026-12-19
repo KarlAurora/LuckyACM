@@ -987,10 +987,10 @@ export class AcmStateStore {
       if ('hideTags' in dp) {
         if (typeof dp.hideTags === 'boolean' && dp.hideTags !== group.dailyProblem.hideTags) {
           group.dailyProblem.hideTags = dp.hideTags
-          changes.push(`每日一题题目标签：${dp.hideTags ? '隐藏（防剧透）' : '显示'}`)
+          changes.push(`每日一题/随机推题标签：${dp.hideTags ? '隐藏（防剧透）' : '显示'}`)
         } else if (dp.hideTags === null && group.dailyProblem.hideTags !== undefined) {
           delete group.dailyProblem.hideTags
-          changes.push('每日一题题目标签：恢复跟随全局设置')
+          changes.push('每日一题/随机推题标签：恢复跟随全局设置')
         }
       }
     }

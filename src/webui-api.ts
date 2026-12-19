@@ -304,6 +304,7 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
         ratingMax?: number
         luoguDifficultyMin?: number
         luoguDifficultyMax?: number
+        hideTags?: boolean
         push?: boolean
       }>(request)
       if (!body.isOk) return body.response
@@ -323,6 +324,7 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
           ratingMax: body.value.ratingMax,
           luoguDifficultyMin: body.value.luoguDifficultyMin,
           luoguDifficultyMax: body.value.luoguDifficultyMax,
+          hideTags: typeof body.value.hideTags === 'boolean' ? body.value.hideTags : undefined,
         },
         {
           push: Boolean(body.value.push),

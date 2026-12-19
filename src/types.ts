@@ -175,6 +175,7 @@ export interface RandomPickRequest {
   luoguDifficultyMin?: number
   luoguDifficultyMax?: number
   includeBrief?: boolean
+  hideTags?: boolean
 }
 
 export interface RandomPickRecord {
@@ -254,7 +255,7 @@ export interface GroupDailyProblemConfig {
   luoguDifficultyMax: number
   aiRequirement: string
   includeBrief: boolean
-  /** Optional per-group override for hiding problem tags in daily problem messages (`undefined` inherits global plugin setting). */
+  /** Optional per-group override for hiding problem tags in daily & random pick messages (`undefined` inherits global plugin setting). */
   hideTags?: boolean
   lastPushedDate?: string
 }

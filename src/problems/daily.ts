@@ -372,6 +372,7 @@ export class DailyProblemEngine {
       excludeKeys?: string[]
       excludeLabels?: string[]
       useAiSummary?: boolean
+      hideTags?: boolean
       maxStatementChars?: number
       nowMs?: number
     } = {},
@@ -379,6 +380,7 @@ export class DailyProblemEngine {
     const nowMs = options.nowMs ?? Date.now()
     const includeBrief = request.includeBrief ?? fallbackConfig.includeBrief
     const useAiSummary = options.useAiSummary ?? true
+    const hideTags = options.hideTags ?? request.hideTags ?? fallbackConfig.hideTags ?? false
     const intent = resolveRandomPickIntent(request, fallbackConfig)
 
     if (intent.resolvedMode === 'ai-nl') {
@@ -391,6 +393,7 @@ export class DailyProblemEngine {
           excludeLabels: options.excludeLabels,
           includeBrief,
           useAiSummary,
+          hideTags,
           summarizer: this.summarizer,
           maxStatementChars: options.maxStatementChars,
           logger: this.logger,
@@ -497,17 +500,29 @@ export class DailyProblemEngine {
   }
 
   /** Formats an ad-hoc random recommended problem message for QQ groups. */
-  formatRandomPickMessage(record: RandomPickRecord): string {
+  formatRandomPickMessage(
+    record: RandomPickRecord,
+    dailyConfig?: GroupDailyProblemConfig,
+    options: { hideTags?: boolean } = {},
+  ): string {
     const p = record.problem
+    const hideTags = options.hideTags ?? dailyConfig?.hideTags ?? false
     const modeBadge =
       record.mode === 'ai-nl'
         ? `🤖 AI 自然语言找题${record.verified ? '（已核验原题）' : ''}`
         : `📚 OJ 标签随机推题（${p.platform.toUpperCase()}）`
+    const displayQueryLabel =
+      hideTags && record.mode === 'oj-tag'
+        ? record.queryLabel
+            .split(' | ')
+            .filter((part) => !part.startsWith('标签 '))
+            .join(' | ')
+        : record.queryLabel
 
     const lines: string[] = [
       `🎲 随机推题`,
       `方式：${modeBadge}`,
-      `条件：${record.queryLabel}`,
+      `条件：${displayQueryLabel}`,
       `题目：${p.problemId} - ${p.title}`,
     ]
 
@@ -517,7 +532,7 @@ export class DailyProblemEngine {
     if (p.solvedCount) metaParts.push(`通过人数：${p.solvedCount}`)
     if (metaParts.length > 0) lines.push(metaParts.join(' | '))
 
-    if (p.tags.length > 0) {
+    if (!hideTags && p.tags.length > 0) {
       lines.push(`标签：${p.tags.slice(0, 8).join('、')}`)
     }
     if (record.aiReason) {

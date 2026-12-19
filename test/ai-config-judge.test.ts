@@ -41,6 +41,7 @@ describe('AI client, NL config parser, and AI solution judge', () => {
     expect(isLikelyNaturalLanguageConfigIntent('帮我把每日一题改成每天早上9点推CF 1600分的DP题')).toBe(true)
     expect(isLikelyNaturalLanguageConfigIntent('每日一题隐藏题目标签')).toBe(true)
     expect(isLikelyNaturalLanguageConfigIntent('把每日一题的标签隐藏掉')).toBe(true)
+    expect(isLikelyNaturalLanguageConfigIntent('把随机推题的标签隐藏')).toBe(true)
     expect(isLikelyNaturalLanguageConfigIntent('把比赛提醒时间调整到8点半')).toBe(true)
     expect(isLikelyNaturalLanguageConfigIntent('今天晚饭吃什么好呢')).toBe(false)
     expect(isLikelyNaturalLanguageConfigIntent('这道DP题好难啊')).toBe(false)

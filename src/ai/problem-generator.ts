@@ -280,6 +280,7 @@ export async function recommendProblemByNaturalLanguage(
     excludeLabels?: string[]
     includeBrief?: boolean
     useAiSummary?: boolean
+    hideTags?: boolean
     summarizer?: ProblemSummarizer
     maxStatementChars?: number
     logger?: PluginLogger
@@ -289,6 +290,11 @@ export async function recommendProblemByNaturalLanguage(
   const lines = [`用户自然语言找题需求：\n${fencedQuery.wrapped}`]
   if (options.sourceHint && options.sourceHint !== 'any') {
     lines.push(`指定 OJ 平台偏好：${options.sourceHint}`)
+  }
+  if (options.hideTags) {
+    lines.push(
+      '显示要求：当前已开启隐藏题目标签，请勿在 reason 或 summary 中点明具体算法分类或标签名称（如 DP、图论、最短路、线段树、贪心等），仅从题目背景、思维风格或训练层次描述推荐理由。',
+    )
   }
   if (options.excludeLabels && options.excludeLabels.length > 0) {
     lines.push(`近期已推过的题目（请避开）：${options.excludeLabels.slice(0, 30).join('；')}`)

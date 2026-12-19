@@ -302,6 +302,40 @@ describe('Problem references, tags, OJ bank search, and DailyProblemEngine', () 
       { hideTags: true, nowMs: Date.parse('2026-12-18T09:00:00+08:00') },
     )
     expect(capturedAiUserPrompt).toContain('隐藏题目标签')
+
+    // Random pick (OJ tag search) hides both problem tags and filter tag segment in 条件 when hideTags is enabled
+    const ojRandomRecord = await daily.pickRandomProblem({}, baseGroupDaily, { hideTags: true })
+    const ojRandomVisible = daily.formatRandomPickMessage(ojRandomRecord, baseGroupDaily)
+    expect(ojRandomVisible).toContain('标签 图论')
+    expect(ojRandomVisible).toContain('标签：')
+    expect(ojRandomVisible).toContain('graphs')
+
+    const ojRandomHidden = daily.formatRandomPickMessage(ojRandomRecord, baseGroupDaily, { hideTags: true })
+    expect(ojRandomHidden).toContain('CF1842D')
+    expect(ojRandomHidden).toContain('条件：题库 codeforces | 难度 1500~2000')
+    expect(ojRandomHidden).not.toContain('标签 图论')
+    expect(ojRandomHidden).not.toContain('标签：')
+    expect(ojRandomHidden).not.toContain('shortest paths')
+
+    const ojRandomHiddenViaConfig = daily.formatRandomPickMessage(ojRandomRecord, {
+      ...baseGroupDaily,
+      hideTags: true,
+    })
+    expect(ojRandomHiddenViaConfig).not.toContain('标签：')
+    expect(ojRandomHiddenViaConfig).not.toContain('标签 图论')
+
+    // Random pick (AI natural language) passes anti-tag-spoiler guidance and hides problem tags while keeping NL query
+    capturedAiUserPrompt = ''
+    const nlRandomRecord = await daily.pickRandomProblem(
+      { query: '一道适合区域赛银牌的思维构造题' },
+      baseGroupDaily,
+      { hideTags: true },
+    )
+    expect(capturedAiUserPrompt).toContain('隐藏题目标签')
+    const nlRandomHidden = daily.formatRandomPickMessage(nlRandomRecord, baseGroupDaily, { hideTags: true })
+    expect(nlRandomHidden).toContain('条件：一道适合区域赛银牌的思维构造题')
+    expect(nlRandomHidden).not.toContain('标签：')
+    expect(nlRandomHidden).not.toContain('shortest paths')
   })
 
   it('auto-routes random pick between OJ tag search and AI natural-language search and preserves constraints in fallback', async () => {

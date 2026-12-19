@@ -709,7 +709,7 @@ function GroupsTab({ status, onUpdated }) {
               ),
               h(
                 FieldLabel,
-                { label: '每日一题题目标签显示' },
+                { label: '每日一题 / 随机推题标签显示' },
                 h(SelectInput, {
                   value:
                     draft.dailyProblem.hideTags === true

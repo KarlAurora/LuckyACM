@@ -328,7 +328,7 @@ export class LuckyAcmService extends Service {
     }
   }
 
-  /** Resolves whether daily problem messages for a group should hide problem tags. */
+  /** Resolves whether daily problem and random pick messages for a group should hide problem tags. */
   resolveDailyHideTags(dailyConfig?: GroupDailyProblemConfig): boolean {
     return dailyConfig?.hideTags ?? this._config.dailyProblem.hideTags
   }
@@ -556,16 +556,18 @@ export class LuckyAcmService extends Service {
       ...randomHistory.slice(0, 15).map((r) => `${r.problem.problemId} (${r.problem.title})`),
     ]
 
+    const hideTags = request.hideTags ?? this.resolveDailyHideTags(group.dailyProblem)
     const record = await this.daily.pickRandomProblem(request, group.dailyProblem, {
       excludeKeys,
       excludeLabels,
       useAiSummary: this._config.dailyProblem.useAiProblemSummary,
+      hideTags,
       maxStatementChars: this._config.judge.maxStatementChars,
       nowMs: options.nowMs,
     })
 
     await this.store.recordRandomPick(groupId, record)
-    const message = this.daily.formatRandomPickMessage(record)
+    const message = this.daily.formatRandomPickMessage(record, group.dailyProblem, { hideTags })
 
     let sent = false
     if (options.push) {

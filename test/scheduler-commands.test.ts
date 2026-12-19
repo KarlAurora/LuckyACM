@@ -492,11 +492,14 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
       },
     })
 
-    // 1. Default global setting shows tags
+    // 1. Default global setting shows tags on both daily problem and random pick
     const before = await harness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
     expect(before.returned).toContain('标签：dp、trees')
+    const beforeRandom = await harness.runCommand('随机推题', [''], {}, { groupId: 'group-hide' })
+    expect(beforeRandom.returned).toContain('标签：dp、trees')
+    expect(beforeRandom.returned).toContain('标签 dp')
 
-    // 2. Enabling global hideTags immediately hides tags even for today's already-pinned problem & scheduler push
+    // 2. Enabling global hideTags immediately hides tags on daily problem, random pick & scheduler push
     await service.updateConfig({
       dailyProblem: {
         ...service.config.dailyProblem,
@@ -508,6 +511,12 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     expect(afterGlobalHide.returned).toContain('CF1900C')
     expect(afterGlobalHide.returned).not.toContain('标签：')
     expect(afterGlobalHide.returned).not.toContain('trees')
+
+    const afterGlobalHideRandom = await harness.runCommand('随机推题', [''], {}, { groupId: 'group-hide' })
+    expect(afterGlobalHideRandom.returned).toContain('CF1900C')
+    expect(afterGlobalHideRandom.returned).not.toContain('标签：')
+    expect(afterGlobalHideRandom.returned).not.toContain('标签 dp')
+    expect(afterGlobalHideRandom.returned).not.toContain('trees')
 
     const statusCmd = await harness.runCommand('每日一题', ['status'], {}, { groupId: 'group-hide' })
     expect(statusCmd.returned).toContain('题目标签：隐藏（跟随全局）')
@@ -536,6 +545,8 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
 
     const overriddenShow = await harness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
     expect(overriddenShow.returned).toContain('标签：dp、trees')
+    const overriddenShowRandom = await harness.runCommand('随机推题', [''], {}, { groupId: 'group-hide' })
+    expect(overriddenShowRandom.returned).toContain('标签：dp、trees')
 
     // Persist & reload from disk on a fresh context keeps per-group override intact
     await service.store.flush()
@@ -579,6 +590,19 @@ describe('Scheduler, group commands, NL @Bot config, and WebUI API integration',
     )
     const backToHidden = await reloadedHarness.runCommand('每日一题', [''], {}, { groupId: 'group-hide' })
     expect(backToHidden.returned).not.toContain('标签：')
+
+    const randomApiHidden = (await (
+      await reloadedWebHandler.fetch(
+        new Request(`http://localhost${WEBUI_API_PREFIX}/problems/random`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ groupId: 'group-hide' }),
+        }),
+      )
+    ).json()) as any
+    expect(randomApiHidden.success).toBe(true)
+    expect(randomApiHidden.data.message).not.toContain('标签：')
+    expect(randomApiHidden.data.message).not.toContain('标签 dp')
 
     reloadedHarness.disposeAll()
     harness.disposeAll()
