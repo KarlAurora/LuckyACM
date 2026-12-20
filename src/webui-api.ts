@@ -1,11 +1,14 @@
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { LuckyAcmService } from './service.js'
 import type {
+  BoardFormatMode,
+  CcpcRevealScope,
   ContestPlatform,
   DailyProblemMode,
   DailyProblemSource,
   GroupConfigPatch,
   RandomPickMode,
+  ScoreboardTheme,
   TagMatchMode,
 } from './types.js'
 import { formatErrorMessage } from './utils/text.js'
@@ -239,8 +242,26 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
         officialOnly?: boolean
         limit?: number
         forceRefresh?: boolean
+        formatMode?: BoardFormatMode
+        revealScope?: CcpcRevealScope
+        theme?: ScoreboardTheme
+        includeImage?: boolean
       }>(request)
       if (!body.isOk) return body.response
+      const formatMode =
+        body.value.formatMode === 'icpc' ||
+        body.value.formatMode === 'ccpc-new' ||
+        body.value.formatMode === 'auto'
+          ? body.value.formatMode
+          : undefined
+      const revealScope =
+        body.value.revealScope === 'official' || body.value.revealScope === 'all'
+          ? body.value.revealScope
+          : undefined
+      const theme =
+        body.value.theme === 'dark' || body.value.theme === 'light'
+          ? body.value.theme
+          : undefined
       const res = await service.queryScoreboardForGroup(body.value.groupId, {
         keyword: body.value.keyword,
         contestPath: body.value.contestPath,
@@ -249,8 +270,22 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
         officialOnly: Boolean(body.value.officialOnly),
         limit: body.value.limit,
         forceRefresh: Boolean(body.value.forceRefresh),
+        formatMode,
+        revealScope,
+        theme,
+        renderImage: body.value.includeImage !== false,
       })
-      return ok(res)
+      return ok({
+        results: res.results,
+        message: res.message,
+        html: res.html,
+        imageDataUrl: res.image ? `data:image/png;base64,${res.image.png.toString('base64')}` : null,
+        imageWidth: res.image?.width ?? null,
+        imageHeight: res.image?.height ?? null,
+        renderBackend: res.image?.backend ?? null,
+        renderDurationMs: res.image?.durationMs ?? null,
+        renderError: res.renderError ?? null,
+      })
     },
 
     'POST /daily/preview': async (request) => {

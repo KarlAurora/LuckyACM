@@ -1,5 +1,11 @@
 import type { Bot, Context, Session } from '@luckylillia-dev/plugin-sdk'
-import type { LLBotAiChatMessage, LLBotAiChatOptions, LLBotAiChatResult, LLBotAiProvider } from '../../src/types.js'
+import type {
+  LLBotAiChatMessage,
+  LLBotAiChatOptions,
+  LLBotAiChatResult,
+  LLBotAiProvider,
+  LLBotPuppeteerService,
+} from '../../src/types.js'
 
 export interface MockHttpRule {
   match: string | RegExp | ((url: string, init?: RequestInit) => boolean)
@@ -44,6 +50,7 @@ export function createMockContext(options: {
   ) => Promise<LLBotAiChatResult> | LLBotAiChatResult
   storageDir?: string
   botSid?: string
+  puppeteer?: LLBotPuppeteerService
 } = {}) {
   const httpRules: MockHttpRule[] = [...(options.httpRules ?? [])]
   const sentMessages: SentGroupMessage[] = []
@@ -134,6 +141,7 @@ export function createMockContext(options: {
   const ctx: any = {
     bots,
     ai: mockAi,
+    puppeteer: options.puppeteer,
     commands: {
       command: registerCommand,
       list: () => [...new Set(commands.values())],
@@ -190,6 +198,7 @@ export function createMockContext(options: {
     inject(deps: readonly string[], callback: (subCtx: any) => void) {
       const hasAll = deps.every((d) => {
         if (d === 'ai') return Boolean(ctx.ai)
+        if (d === 'puppeteer') return Boolean(ctx.puppeteer)
         if (d === 'storage') return Boolean(ctx.storage)
         if (d === 'webuiServer') return Boolean(ctx.webuiServer)
         return true

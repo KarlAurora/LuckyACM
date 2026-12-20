@@ -33,6 +33,8 @@ import type {
   RandomPickRequest,
   ScoreboardQueryOptions,
   ScoreboardQueryResult,
+  ScoreboardRenderResult,
+  ScoreboardTheme,
   StateBackupInfo,
   StateImportResult,
 } from './types.js'
@@ -209,11 +211,12 @@ export class LuckyAcmService extends Service {
     this.logger.info(`已挂载持久化目录：${dir}`)
   }
 
-  /** Gracefully stops timers and flushes all pending disk writes before plugin unload/reload. */
+  /** Gracefully stops timers, closes warm browser renderer, and flushes all pending disk writes before plugin unload/reload. */
   async dispose(): Promise<void> {
     this.isDisposed = true
     this.stopScheduler()
     await this.readyPromise.catch(() => {})
+    await this.scoreboard.dispose().catch(() => {})
     await this.store.flush()
     if (this.store.getDataDir()) {
       this.logger.info('LuckyACM 持久化状态已安全落盘')
@@ -667,11 +670,21 @@ export class LuckyAcmService extends Service {
     return { record, message, sent }
   }
 
-  /** Queries live or group-bound ICPC / CCPC scoreboard standings. */
+  /** Queries live or group-bound ICPC / CCPC scoreboard standings and optionally renders HTML -> PNG image. */
   async queryScoreboardForGroup(
     groupId: string | undefined,
-    options: ScoreboardQueryOptions & { allowCustomHost?: boolean } = {},
-  ): Promise<{ results: ScoreboardQueryResult[]; message: string }> {
+    options: ScoreboardQueryOptions & {
+      allowCustomHost?: boolean
+      renderImage?: boolean
+      theme?: ScoreboardTheme
+    } = {},
+  ): Promise<{
+    results: ScoreboardQueryResult[]
+    message: string
+    html: string
+    image?: ScoreboardRenderResult
+    renderError?: string
+  }> {
     await this.waitUntilReady()
 
     if (options.allowCustomHost === false) {
@@ -698,12 +711,34 @@ export class LuckyAcmService extends Service {
       dataBaseUrl: options.dataBaseUrl ?? (!options.contestQuery ? group?.scoreboard.boundDataBaseUrl : undefined),
     }
 
-    // If no keyword specified and group has watched keywords, search each or show top
     const results = await this.scoreboard.queryStandings(effectiveOptions)
     const message = this.scoreboard.formatQueryResultsMessage(results, {
       timeZone: this._config.timezone,
     })
-    return { results, message }
+    const { html } = this.scoreboard.renderQueryResultsHtml(results, {
+      theme: options.theme,
+      timeZone: this._config.timezone,
+    })
+
+    const shouldRenderImage =
+      results.length > 0 &&
+      (options.renderImage ?? this._config.scoreboard.renderMode === 'image')
+
+    let image: ScoreboardRenderResult | undefined
+    let renderError: string | undefined
+    if (shouldRenderImage) {
+      try {
+        image = await this.scoreboard.renderQueryResultsImage(results, {
+          theme: options.theme,
+          timeZone: this._config.timezone,
+        })
+      } catch (err) {
+        renderError = formatErrorMessage(err)
+        this.logger.warn(`榜单图片渲染失败，已自动回退纯文本发送：${renderError}`)
+      }
+    }
+
+    return { results, message, html, image, renderError }
   }
 
   /** Selects an OJ problem (or today's daily / latest random pick) as the active AI-judging session. */
@@ -922,6 +957,9 @@ export class LuckyAcmService extends Service {
       dataDir: this.store.getDataDir(),
       persistence: this.store.getPersistenceInfo(),
       ai: this.ai.getStatus(),
+      scoreboardRenderer: this.scoreboard.getRendererStatus(),
+      scoreboardRenderMode: this._config.scoreboard.renderMode,
+      scoreboardFormatMode: this._config.scoreboard.defaultFormatMode,
       bots,
       groupCount: groups.length,
       contestReminderActiveGroups: groups.filter((g) => g.contestReminder.enabled).length,

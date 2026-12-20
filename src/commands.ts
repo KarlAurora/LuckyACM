@@ -1,11 +1,17 @@
-import type { Command, Context, Session } from '@luckylillia-dev/plugin-sdk'
+import { h, type Command, type Context, type Session } from '@luckylillia-dev/plugin-sdk'
 import { isLikelyNaturalLanguageConfigIntent } from './ai/config-parser.js'
 import { ALL_CONTEST_PLATFORMS } from './config.js'
 import { parseNumericRangeToken, resolveRandomPickIntent } from './problems/daily.js'
 import { parseProblemReference } from './problems/fetcher.js'
 import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import type { LuckyAcmService } from './service.js'
-import type { ContestPlatform, DailyProblemSource, PluginLogger, RandomPickMode } from './types.js'
+import type {
+  BoardFormatMode,
+  ContestPlatform,
+  DailyProblemSource,
+  PluginLogger,
+  RandomPickMode,
+} from './types.js'
 import { asPlainMessage, formatErrorMessage, stripSatoriMarkup } from './utils/text.js'
 import { normalizePushTime } from './utils/time.js'
 
@@ -394,15 +400,27 @@ function parsePlatformsArg(raw: string): ContestPlatform[] {
   return [...new Set(tokens)]
 }
 
+function parseBoardFormatModeArg(raw: unknown): BoardFormatMode | undefined {
+  if (typeof raw !== 'string') return undefined
+  const val = raw.trim().toLowerCase()
+  if (!val) return undefined
+  if (val === 'auto' || val === '自动') return 'auto'
+  if (val === 'icpc' || val === 'classic' || val === '经典' || val === '传统') return 'icpc'
+  if (val === 'ccpc' || val === 'ccpc-new' || val === 'ccpcnew' || val === 'new' || val === '新赛制') {
+    return 'ccpc-new'
+  }
+  return undefined
+}
+
 function buildHelpMessage(cmd: string): string {
   return [
     `🏆 LuckyACM 竞赛助手指令指南`,
     `1️⃣ 比赛日程与每日提醒`,
     `• 今日比赛 / ${cmd}.contest [-d 天数] [-p cf,at,nc,lg,xcpc] [-f]`,
     `• ${cmd}.contest on [HH:MM] / off — 开启或关闭本群每日比赛提醒`,
-    `2️⃣ ICPC / CCPC 实时外榜查排名`,
-    `• 外榜 / ${cmd}.board [top数量 | 列表 | 搜索关键词]`,
-    `• 查榜 <队名/学校/选手> [-c 赛事路径或关键词] [-o 仅正式队]`,
+    `2️⃣ ICPC / CCPC 实时外榜查排名（支持高清图片渲染与 ICPC/CCPC 新赛制兼容）`,
+    `• 外榜 / ${cmd}.board [top数量 | 列表 | 搜索关键词] [-m auto|icpc|ccpc] [-T 纯文本]`,
+    `• 查榜 <队名/学校/选手> [-c 赛事路径或关键词] [-o 仅正式队] [-m icpc|ccpc] [-T 纯文本]`,
     `• 绑定外榜 <XCPCIO路径或链接 | clear> — 为本群固定赛事外榜`,
     `3️⃣ 每日一题（按推送周期固定）与随机推题（Tag / AI 自然语言）`,
     `• 每日一题 [status | history | on | off | 换题] — 本次推送至下次推送固定同一题，推送前不会提前抽新题`,
@@ -559,17 +577,21 @@ export function registerAcmCommands(
   // 2a. Live ICPC/CCPC scoreboard overview / list
   addCmd(
     ctx
-      .command(`${prefix}.board [arg:text]`, '查看进行中的 ICPC/CCPC 实时外榜或赛事列表')
+      .command(`${prefix}.board [arg:text]`, '查看进行中的 ICPC/CCPC 实时外榜（图片渲染）或赛事列表')
       .alias('外榜', '实时外榜', 'icpc外榜', 'ccpc外榜')
       .option('contest', '-c <contest:string> 指定赛事路径或关键词')
       .option('top', '-t <top:number> 展示前 N 支队伍')
       .option('list', '-l 列出近期 XCPCIO 赛事索引')
+      .option('mode', '-m <mode:string> 赛制视图：auto（自动）| icpc | ccpc（CCPC新赛制）')
+      .option('text', '-T 仅以纯文本发送（跳过图片渲染）')
       .option('fresh', '-f 强制刷新外榜数据')
       .action(async ({ session, options }, rawArg) => {
         const arg = typeof rawArg === 'string' ? stripSatoriMarkup(rawArg) : ''
         const groupId = getGroupKey(session)
         const forceRefresh = Boolean(options.fresh)
         const contestQuery = typeof options.contest === 'string' ? options.contest : undefined
+        const formatMode = parseBoardFormatModeArg(options.mode)
+        const forceText = Boolean(options.text)
 
         if (forceRefresh) {
           const limited = checkFreshRefreshCooldown(
@@ -617,12 +639,17 @@ export function registerAcmCommands(
           }
 
           const topNum = /^\d+$/.test(arg) ? Number(arg) : Number(options.top)
-          const { message } = await service.queryScoreboardForGroup(groupId, {
+          const { message, image } = await service.queryScoreboardForGroup(groupId, {
             contestQuery,
             limit: Number.isFinite(topNum) && topNum > 0 ? topNum : undefined,
             forceRefresh,
+            formatMode,
+            renderImage: forceText ? false : undefined,
             allowCustomHost,
           })
+          if (image && !forceText) {
+            return h.image(image.png, 'image/png')
+          }
           return asPlainMessage(message)
         } catch (err) {
           return asPlainMessage(`❌ 获取实时外榜失败：${formatErrorMessage(err)}`)
@@ -633,11 +660,13 @@ export function registerAcmCommands(
   // 2b. Query team/school/contestant rank on ICPC/CCPC scoreboard
   addCmd(
     ctx
-      .command(`${prefix}.rank [keyword:text]`, '在 ICPC/CCPC 外榜查询指定队名/学校/选手排名')
+      .command(`${prefix}.rank [keyword:text]`, '在 ICPC/CCPC 外榜查询指定队名/学校/选手排名（支持图片渲染）')
       .alias('查榜', '查排名', '外榜查排名')
       .option('contest', '-c <contest:string> 指定赛事路径、链接或关键词')
       .option('official', '-o 仅显示正式队伍（排除打星）')
       .option('limit', '-n <limit:number> 最多返回队伍数量')
+      .option('mode', '-m <mode:string> 赛制视图：auto（自动）| icpc | ccpc（CCPC新赛制）')
+      .option('text', '-T 仅以纯文本发送（跳过图片渲染）')
       .option('fresh', '-f 强制刷新实时榜单')
       .action(async ({ session, options }, rawKeyword) => {
         await service.waitUntilReady()
@@ -646,6 +675,8 @@ export function registerAcmCommands(
         const group = service.store.getGroup(groupId)
         const forceRefresh = Boolean(options.fresh)
         const contestQuery = typeof options.contest === 'string' ? options.contest : undefined
+        const formatMode = parseBoardFormatModeArg(options.mode)
+        const forceText = Boolean(options.text)
 
         if (forceRefresh) {
           const limited = checkFreshRefreshCooldown(
@@ -673,14 +704,19 @@ export function registerAcmCommands(
           // If user didn't supply keyword, check group's watched keywords first
           const effectiveKeyword = keyword || group?.scoreboard.watchedKeywords[0] || ''
           const limitNum = Number(options.limit)
-          const { message } = await service.queryScoreboardForGroup(groupId, {
+          const { message, image } = await service.queryScoreboardForGroup(groupId, {
             keyword: effectiveKeyword,
             contestQuery,
             officialOnly: Boolean(options.official),
             limit: Number.isFinite(limitNum) && limitNum > 0 ? limitNum : undefined,
             forceRefresh,
+            formatMode,
+            renderImage: forceText ? false : undefined,
             allowCustomHost,
           })
+          if (image && !forceText) {
+            return h.image(image.png, 'image/png')
+          }
           return asPlainMessage(message)
         } catch (err) {
           return asPlainMessage(`❌ 外榜查询失败：${formatErrorMessage(err)}`)

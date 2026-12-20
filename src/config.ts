@@ -2,9 +2,13 @@ import { Schema } from '@luckylillia-dev/plugin-sdk'
 import type {
   AiModelSelection,
   AiProviderSource,
+  BoardFormatMode,
+  CcpcRevealScope,
   ContestPlatform,
   DailyProblemMode,
   DailyProblemSource,
+  ScoreboardRenderMode,
+  ScoreboardTheme,
   TagMatchMode,
 } from './types.js'
 
@@ -36,6 +40,12 @@ export interface ScoreboardConfig {
   finishedBoardCacheTtlSec: number
   defaultTopCount: number
   maxSearchResults: number
+  renderMode: ScoreboardRenderMode
+  defaultFormatMode: BoardFormatMode
+  ccpcRevealScope: CcpcRevealScope
+  imageTheme: ScoreboardTheme
+  imageScale: number
+  browserExecutablePath: string
 }
 
 export interface DailyProblemConfig {
@@ -178,6 +188,39 @@ export const Config: Schema<PluginConfig> = Schema.object({
       .max(20)
       .default(8)
       .description('按队名/学校/选手查询时单次最多展示的匹配队伍数'),
+    renderMode: Schema.union([
+      Schema.const('image').description('HTML 渲染为高清图片发送（推荐，无可用浏览器时自动回退纯文本）'),
+      Schema.const('text').description('仅以纯文本发送'),
+    ])
+      .default('image')
+      .description('榜单发送形式'),
+    defaultFormatMode: Schema.union([
+      Schema.const('auto').description('自动识别（ICPC 经典赛制 / CCPC 新赛制动态揭榜与封榜切换）'),
+      Schema.const('icpc').description('强制按 ICPC 经典赛制展示（固定 A~M 题号列）'),
+      Schema.const('ccpc-new').description('强制按 CCPC 新赛制展示（动态题号揭示 + 顶部过题排序栏 + 逐队隐题顺序）'),
+    ])
+      .default('auto')
+      .description('默认榜单赛制视图模式'),
+    ccpcRevealScope: Schema.union([
+      Schema.const('all').description('全部参赛队伍（含打星）'),
+      Schema.const('official').description('仅正式队伍'),
+    ])
+      .default('all')
+      .description('CCPC 新赛制题号揭示门限 min(⌊N×20%⌋, 50) 的队伍统计口径'),
+    imageTheme: Schema.union([
+      Schema.const('light').description('清爽亮色（推荐，移动端高对比清晰易读）'),
+      Schema.const('dark').description('深色电竞风'),
+    ])
+      .default('light')
+      .description('榜单图片视觉主题'),
+    imageScale: Schema.number()
+      .min(1)
+      .max(3)
+      .default(2)
+      .description('榜单图片渲染清晰度倍率（推荐 2x 高清）'),
+    browserExecutablePath: Schema.string()
+      .default('')
+      .description('自定义 Chrome / Edge / Chromium 可执行文件路径（留空则优先使用 ctx.puppeteer 或自动探测本机浏览器）'),
   }).description('ICPC / CCPC 实时外榜设置'),
 
   dailyProblem: Schema.object({
@@ -434,6 +477,18 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
       finishedBoardCacheTtlSec: clampInt(scoreboardRaw.finishedBoardCacheTtlSec, 600, 60, 86400),
       defaultTopCount: clampInt(scoreboardRaw.defaultTopCount, 10, 3, 30),
       maxSearchResults: clampInt(scoreboardRaw.maxSearchResults, 8, 1, 20),
+      renderMode: scoreboardRaw.renderMode === 'text' ? 'text' : 'image',
+      defaultFormatMode:
+        scoreboardRaw.defaultFormatMode === 'icpc' || scoreboardRaw.defaultFormatMode === 'ccpc-new'
+          ? scoreboardRaw.defaultFormatMode
+          : 'auto',
+      ccpcRevealScope: scoreboardRaw.ccpcRevealScope === 'official' ? 'official' : 'all',
+      imageTheme: scoreboardRaw.imageTheme === 'dark' ? 'dark' : 'light',
+      imageScale: clampFloat(scoreboardRaw.imageScale, 2, 1, 3),
+      browserExecutablePath:
+        typeof scoreboardRaw.browserExecutablePath === 'string'
+          ? scoreboardRaw.browserExecutablePath.trim()
+          : '',
     },
     dailyProblem: {
       defaultPushTime: sanitizeTime(dailyRaw.defaultPushTime, '09:00'),

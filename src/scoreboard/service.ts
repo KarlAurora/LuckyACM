@@ -1,11 +1,16 @@
 import type { PluginConfig } from '../config.js'
 import type {
+  LLBotPuppeteerService,
   MedalKind,
   PluginLogger,
   ScoreboardQueryOptions,
   ScoreboardQueryResult,
+  ScoreboardRenderResult,
+  ScoreboardTheme,
+  ScoreboardViewMeta,
   XcpcioBoardSnapshot,
   XcpcioContestSummary,
+  XcpcioProblemStatus,
   XcpcioTeamStanding,
 } from '../types.js'
 import { LruCache, SingleflightMap } from '../utils/concurrency.js'
@@ -17,10 +22,20 @@ import {
 import { formatErrorMessage, normalizeMatchText } from '../utils/text.js'
 import { formatShortDateTime } from '../utils/time.js'
 import {
+  ScoreboardImageRenderer,
+  type ScoreboardRendererStatus,
+} from './renderer.js'
+import {
+  renderScoreboardHtml,
+  type RenderedScoreboardHtml,
+} from './template.js'
+import {
   computeXcpcioBoardSnapshot,
   flattenContestListTree,
   matchTeamStandingTokens,
+  orderTeamHiddenProblemsCcpc,
   parseXcpcioTargetInput,
+  resolveScoreboardViewMeta,
   type XcpcioContestTree,
   type XcpcioRawConfig,
   type XcpcioRawRun,
@@ -55,16 +70,35 @@ export class ScoreboardService {
   private contestListCache: ContestListCache | null = null
   private readonly snapshotCache = new LruCache<string, XcpcioBoardSnapshot>(MAX_SNAPSHOT_CACHE_ENTRIES)
   private readonly inflight = new SingleflightMap()
+  readonly renderer: ScoreboardImageRenderer
 
   constructor(
     private readonly http: AcmHttpClient,
     private readonly getConfig: () => PluginConfig,
     private readonly logger?: PluginLogger,
-  ) {}
+  ) {
+    this.renderer = new ScoreboardImageRenderer(
+      () => this.getConfig().scoreboard.browserExecutablePath,
+      logger,
+    )
+  }
+
+  attachPuppeteer(service: LLBotPuppeteerService): () => void {
+    return this.renderer.attachPuppeteer(service)
+  }
+
+  getRendererStatus(): ScoreboardRendererStatus {
+    return this.renderer.getStatus()
+  }
 
   clearCache(): void {
     this.contestListCache = null
     this.snapshotCache.clear()
+    this.renderer.clearCache()
+  }
+
+  async dispose(): Promise<void> {
+    await this.renderer.dispose()
   }
 
   /** Lists all indexed XCPCIO contests with TTL caching. */
@@ -347,6 +381,9 @@ export class ScoreboardService {
       ),
     )
 
+    const formatMode = options.formatMode ?? cfg.scoreboard.defaultFormatMode
+    const revealScope = options.revealScope ?? cfg.scoreboard.ccpcRevealScope
+
     const results: ScoreboardQueryResult[] = snapshots.map((snapshot) => {
       let pool = snapshot.standings
       if (options.officialOnly) {
@@ -356,11 +393,14 @@ export class ScoreboardService {
         keywordTokens.length > 0
           ? pool.filter((t) => matchTeamStandingTokens(t, keywordTokens))
           : pool
+      const view = resolveScoreboardViewMeta(snapshot, { formatMode, revealScope })
       return {
         snapshot,
         matchedTeams: matched.slice(0, limit),
         totalMatched: matched.length,
         keyword,
+        officialOnly: Boolean(options.officialOnly),
+        view,
       }
     })
 
@@ -373,23 +413,105 @@ export class ScoreboardService {
     return results
   }
 
-  /** Formats a compact per-problem progress summary like `A+(FB) B+1 C-2 D?1`. */
-  formatTeamProblemSummary(team: XcpcioTeamStanding): string {
+  private formatProblemToken(p: XcpcioProblemStatus, displayLabel: string): string | null {
+    if (p.solved) {
+      const tries = p.wrongAttempts > 0 ? `+${p.wrongAttempts}` : '+'
+      return `${displayLabel}${tries}${p.isFirstBlood ? '★' : ''}`
+    }
+    if (p.pendingAttempts > 0) {
+      return `${displayLabel}?${p.pendingAttempts}`
+    }
+    if (p.wrongAttempts > 0) {
+      return `${displayLabel}-${p.wrongAttempts}`
+    }
+    return null
+  }
+
+  /**
+   * Formats a compact per-problem progress summary like `A+(FB) B+1 C-2 D?1`.
+   * When CCPC new-format dynamic reveal is active, hidden problems never leak their
+   * real labels and are ordered strictly by the per-team CCPC new-format rule.
+   */
+  formatTeamProblemSummary(team: XcpcioTeamStanding, view?: ScoreboardViewMeta): string {
     const tokens: string[] = []
-    for (const p of team.problems) {
-      if (p.solved) {
-        const tries = p.wrongAttempts > 0 ? `+${p.wrongAttempts}` : '+'
-        tokens.push(`${p.label}${tries}${p.isFirstBlood ? '★' : ''}`)
-      } else if (p.pendingAttempts > 0) {
-        tokens.push(`${p.label}?${p.pendingAttempts}`)
-      } else if (p.wrongAttempts > 0) {
-        tokens.push(`${p.label}-${p.wrongAttempts}`)
+    if (view?.ccpcNewActive) {
+      for (const idx of view.revealedIndices) {
+        const p = team.problems[idx]
+        if (!p) continue
+        const tok = this.formatProblemToken(p, p.label)
+        if (tok) tokens.push(tok)
+      }
+      for (const item of orderTeamHiddenProblemsCcpc(team, view.unrevealedIndices)) {
+        const tok = this.formatProblemToken(item.status, '?')
+        if (tok) tokens.push(tok)
+      }
+    } else {
+      for (const p of team.problems) {
+        const tok = this.formatProblemToken(p, p.label)
+        if (tok) tokens.push(tok)
       }
     }
     return tokens.length > 0 ? tokens.join(' ') : '暂无有效提交'
   }
 
-  /** Formats scoreboard query results as a clean QQ message. */
+  /** Renders scoreboard query results into a standalone HTML document (ICPC & CCPC new format). */
+  renderQueryResultsHtml(
+    results: ScoreboardQueryResult[],
+    options: { theme?: ScoreboardTheme; timeZone?: string } = {},
+  ): RenderedScoreboardHtml {
+    const cfg = this.getConfig()
+    return renderScoreboardHtml(results, {
+      theme: options.theme ?? cfg.scoreboard.imageTheme,
+      timeZone: options.timeZone ?? cfg.timezone,
+    })
+  }
+
+  /** Renders scoreboard query results as a crisp PNG image via HTML -> headless browser export. */
+  async renderQueryResultsImage(
+    results: ScoreboardQueryResult[],
+    options: { theme?: ScoreboardTheme; scale?: number; timeZone?: string } = {},
+  ): Promise<ScoreboardRenderResult> {
+    const cfg = this.getConfig()
+    const theme = options.theme ?? cfg.scoreboard.imageTheme
+    const scale = options.scale ?? cfg.scoreboard.imageScale
+    const timeZone = options.timeZone ?? cfg.timezone
+    const { html, suggestedWidth } = renderScoreboardHtml(results, { theme, timeZone })
+
+    const totalRows = results.reduce((sum, r) => sum + Math.max(1, r.matchedTeams.length), 0)
+    const estimatedHeight = Math.min(5800, Math.max(420, 260 * results.length + totalRows * 66))
+
+    const cacheKey = [
+      theme,
+      scale,
+      timeZone,
+      ...results.map((r) =>
+        [
+          r.snapshot.contest.path,
+          r.snapshot.fetchedAtMs,
+          r.keyword,
+          r.officialOnly ? 'off' : 'all',
+          r.view.effectiveRuleset,
+          r.view.ccpcNewActive ? `ccpc:${r.view.revealScope}:${r.view.revealThreshold}` : 'classic',
+          r.matchedTeams.map((t) => `${t.teamId}:${t.solved}:${t.penaltySec}`).join(','),
+        ].join('|'),
+      ),
+    ].join('##')
+
+    const hasLive = results.some((r) => r.snapshot.contest.status === 'running')
+    const cacheTtlMs = hasLive
+      ? cfg.scoreboard.liveBoardCacheTtlSec * 1000
+      : cfg.scoreboard.finishedBoardCacheTtlSec * 1000
+
+    return this.renderer.renderHtmlToPng(html, {
+      width: suggestedWidth,
+      scale,
+      estimatedHeight,
+      cacheKey,
+      cacheTtlMs,
+    })
+  }
+
+  /** Formats scoreboard query results as a clean QQ plain-text message (also used as fallback). */
   formatQueryResultsMessage(
     results: ScoreboardQueryResult[],
     options: { timeZone?: string } = {},
@@ -398,13 +520,13 @@ export class ScoreboardService {
     if (results.length === 0) {
       return [
         '📊 当前暂无进行中的 ICPC / CCPC 实时外榜。',
-        '提示：可使用「外榜 列表」查看近期赛事，或「外榜 绑定 <赛事路径或XCPCIO链接>」绑定指定榜单后查榜。',
+        '提示：可使用「外榜 列表」查看近期赛事，或「绑定外榜 <赛事路径或XCPCIO链接>」绑定指定榜单后查榜。',
       ].join('\n')
     }
 
     const blocks: string[] = []
     for (const res of results) {
-      const { snapshot, matchedTeams, totalMatched, keyword } = res
+      const { snapshot, matchedTeams, totalMatched, keyword, view } = res
       const statusLabel =
         snapshot.contest.status === 'running'
           ? snapshot.isFrozen
@@ -414,9 +536,18 @@ export class ScoreboardService {
             ? '⏳ 未开始'
             : '🏁 已结束'
 
+      const rulesetLabel = view.ccpcNewActive
+        ? `CCPC 新赛制（揭示门限 ≥${view.revealThreshold}队，已揭示 ${view.revealedIndices.length}/${snapshot.problems.length}）`
+        : view.isFrozenClassicFallback
+          ? 'CCPC 新赛制（封榜恢复全题号）'
+          : snapshot.contestSeries === 'ccpc'
+            ? 'CCPC 赛制'
+            : 'ICPC 赛制'
+
       const lines: string[] = [
         `🏆 ${snapshot.contest.name}`,
-        `状态：${statusLabel} | 队伍：${snapshot.officialTeams}/${snapshot.totalTeams}（正式/总计）| 提交：${snapshot.totalRuns}`,
+        `赛制：${rulesetLabel} | 状态：${statusLabel}`,
+        `队伍：${snapshot.officialTeams}/${snapshot.totalTeams}（正式/总计）| 提交：${snapshot.totalRuns}`,
       ]
       if (snapshot.contest.startTimeSec > 0) {
         lines.push(
@@ -452,7 +583,7 @@ export class ScoreboardService {
           lines.push(
             `• ${rankParts.join(' | ')} ${orgPart}${team.name}`,
             `   过题：${team.solved} 题 | 罚时：${team.penaltyMin} 分钟${pendingPart}${memberPart}`,
-            `   题况：${this.formatTeamProblemSummary(team)}`,
+            `   题况：${this.formatTeamProblemSummary(team, view)}`,
           )
         }
         if (totalMatched > matchedTeams.length) {

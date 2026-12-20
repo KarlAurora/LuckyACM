@@ -15,6 +15,14 @@ export type { PluginConfig }
 export { LuckyAcmService } from './service.js'
 export { ContestTrackerService } from './contests/service.js'
 export { ScoreboardService } from './scoreboard/service.js'
+export { ScoreboardImageRenderer, findSystemBrowserExecutable } from './scoreboard/renderer.js'
+export { renderScoreboardHtml } from './scoreboard/template.js'
+export {
+  computeCcpcRevealThreshold,
+  computeXcpcioBoardSnapshot,
+  orderTeamHiddenProblemsCcpc,
+  resolveScoreboardViewMeta,
+} from './scoreboard/xcpcio.js'
 export { OjProblemService, parseProblemReference } from './problems/fetcher.js'
 export { DailyProblemEngine, parseNumericRangeToken, resolveRandomPickIntent } from './problems/daily.js'
 export { isKnownAlgorithmTag } from './problems/tags.js'
@@ -94,6 +102,15 @@ export function apply(
     if (!aiCtx.ai) return
     const detach = service.ai.attachAiProvider(aiCtx.ai)
     service.logger.info(`已自动接入 LLBot AI 服务 (ctx.ai)：${service.ai.getStatus().activeBackendLabel}`)
+    subCtx.effect(() => detach)
+  })
+
+  // Dynamically bind optional LLBot Puppeteer service for scoreboard HTML -> PNG export
+  ctx.inject(['puppeteer'], (subCtx) => {
+    const pupCtx = subCtx as AcmContext
+    if (!pupCtx.puppeteer) return
+    const detach = service.scoreboard.attachPuppeteer(pupCtx.puppeteer)
+    service.logger.info('已自动接入 LLBot Puppeteer 服务 (ctx.puppeteer) 用于渲染榜单图片')
     subCtx.effect(() => detach)
   })
 

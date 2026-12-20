@@ -49,10 +49,35 @@ export interface XcpcioProblemStatus {
   label: string
   solved: boolean
   solvedTimeMin: number | null
+  solvedTimeSec: number | null
   attempts: number
   wrongAttempts: number
   pendingAttempts: number
+  lastSubmitSec: number | null
   isFirstBlood: boolean
+}
+
+export type ContestSeries = 'icpc' | 'ccpc' | 'other'
+export type BoardRuleset = 'icpc' | 'ccpc-new'
+export type BoardFormatMode = 'auto' | 'icpc' | 'ccpc-new'
+export type PenaltyCalculationMode =
+  | 'in_minutes'
+  | 'in_seconds'
+  | 'accumulate_in_seconds_and_finally_to_the_minute'
+export type ScoreboardRenderMode = 'image' | 'text'
+export type ScoreboardTheme = 'light' | 'dark'
+export type CcpcRevealScope = 'all' | 'official'
+
+export interface XcpcioProblemSummary {
+  id: string
+  label: string
+  balloonBg?: string
+  balloonFg?: string
+  solvedTeams: number
+  attemptedTeams: number
+  totalSubmissions: number
+  pendingSubmissions: number
+  firstBloodSec: number | null
 }
 
 export type MedalKind = 'gold' | 'silver' | 'bronze'
@@ -69,6 +94,8 @@ export interface XcpcioTeamStanding {
   isGirl: boolean
   solved: number
   penaltyMin: number
+  penaltySec: number
+  lastSolvedSec: number
   pendingCount: number
   rank: number
   officialRank: number | null
@@ -79,15 +106,36 @@ export interface XcpcioTeamStanding {
 
 export interface XcpcioBoardSnapshot {
   contest: XcpcioContestSummary
+  contestSeries: ContestSeries
+  penaltyMode: PenaltyCalculationMode
+  ccpcDefaultNewFormat: boolean
   penaltyPerWrongSec: number
   frozenTimeSec: number
   isFrozen: boolean
   problemLabels: string[]
+  problems: XcpcioProblemSummary[]
+  medalThresholds: { gold: number; silver: number; bronze: number } | null
   totalTeams: number
   officialTeams: number
   totalRuns: number
   fetchedAtMs: number
   standings: XcpcioTeamStanding[]
+}
+
+export interface ScoreboardViewMeta {
+  requestedMode: BoardFormatMode
+  effectiveRuleset: BoardRuleset
+  /** True when CCPC new-format dynamic reveal & per-team hidden problem ordering is active. */
+  ccpcNewActive: boolean
+  /** True when a live CCPC new-format contest entered final-hour freeze and switched to classic full-label view. */
+  isFrozenClassicFallback: boolean
+  revealThreshold: number
+  revealScope: CcpcRevealScope
+  revealBaseCount: number
+  revealedIndices: number[]
+  unrevealedIndices: number[]
+  /** Indices into `snapshot.problems` sorted by live AC team count DESC (CCPC top problem bar). */
+  topBarOrder: number[]
 }
 
 export interface ScoreboardQueryOptions {
@@ -98,6 +146,8 @@ export interface ScoreboardQueryOptions {
   officialOnly?: boolean
   limit?: number
   forceRefresh?: boolean
+  formatMode?: BoardFormatMode
+  revealScope?: CcpcRevealScope
 }
 
 export interface ScoreboardQueryResult {
@@ -105,6 +155,31 @@ export interface ScoreboardQueryResult {
   matchedTeams: XcpcioTeamStanding[]
   totalMatched: number
   keyword: string
+  officialOnly?: boolean
+  view: ScoreboardViewMeta
+}
+
+export interface ScoreboardRenderResult {
+  png: Buffer
+  html: string
+  width: number
+  height: number
+  backend: string
+  durationMs: number
+}
+
+/** Optional Cordis/Koishi-compatible Puppeteer service shape when available on LLBot. */
+export interface LLBotPuppeteerPage {
+  setViewport?(viewport: { width: number; height: number; deviceScaleFactor?: number }): Promise<void>
+  setContent(html: string, options?: { waitUntil?: string; timeout?: number }): Promise<void>
+  evaluate?<T = unknown>(fn: string | ((...args: any[]) => T), ...args: any[]): Promise<T>
+  screenshot(options?: Record<string, unknown>): Promise<Buffer | Uint8Array | string>
+  close(): Promise<void>
+}
+
+export interface LLBotPuppeteerService {
+  page?(): Promise<LLBotPuppeteerPage>
+  render?(content: string, callback?: (page: LLBotPuppeteerPage, next: (handle?: unknown) => Promise<string>) => Promise<string>): Promise<string>
 }
 
 /** Supported online judge platforms for problem search and solution judging. */
@@ -429,5 +504,6 @@ export interface StateImportResult {
 
 export interface AcmContext extends Context {
   ai?: LLBotAiProvider
+  puppeteer?: LLBotPuppeteerService
   baseUrl?: string
 }

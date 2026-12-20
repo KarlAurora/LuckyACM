@@ -941,13 +941,30 @@ function ContestsTab() {
   )
 }
 
+const BOARD_FORMAT_OPTIONS = [
+  { value: 'auto', label: '自动识别（ICPC / CCPC 新赛制）' },
+  { value: 'icpc', label: 'ICPC 经典赛制（固定题号列）' },
+  { value: 'ccpc-new', label: 'CCPC 新赛制（动态题号揭示）' },
+]
+
+const BOARD_THEME_OPTIONS = [
+  { value: 'light', label: '清爽亮色' },
+  { value: 'dark', label: '深色电竞风' },
+]
+
 function ScoreboardTab() {
   const ctx = usePluginContext()
   const [contests, setContests] = useState([])
   const [contestInput, setContestInput] = useState('')
   const [keyword, setKeyword] = useState('')
   const [officialOnly, setOfficialOnly] = useState(false)
+  const [formatMode, setFormatMode] = useState('auto')
+  const [theme, setTheme] = useState('light')
+  const [previewMode, setPreviewMode] = useState('image')
   const [output, setOutput] = useState('')
+  const [htmlPreview, setHtmlPreview] = useState('')
+  const [imageDataUrl, setImageDataUrl] = useState('')
+  const [renderMeta, setRenderMeta] = useState(null)
   const [loading, setLoading] = useState(false)
 
   const loadContests = useCallback(async () => {
@@ -975,13 +992,31 @@ function ScoreboardTab() {
           contestQuery: contestInput.trim() || undefined,
           keyword: keyword.trim() || undefined,
           officialOnly,
+          formatMode,
+          theme,
+          includeImage: true,
           forceRefresh,
         },
       })
       setOutput(res.message || '')
+      setHtmlPreview(res.html || '')
+      setImageDataUrl(res.imageDataUrl || '')
+      setRenderMeta({
+        backend: res.renderBackend || null,
+        width: res.imageWidth || null,
+        height: res.imageHeight || null,
+        durationMs: res.renderDurationMs ?? null,
+        error: res.renderError || null,
+      })
+      if (!res.imageDataUrl && res.html && previewMode === 'image') {
+        setPreviewMode('html')
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setOutput(`查询失败：${msg}`)
+      setHtmlPreview('')
+      setImageDataUrl('')
+      setRenderMeta(null)
       ctx.toast(msg, 'error')
     } finally {
       setLoading(false)
@@ -994,7 +1029,7 @@ function ScoreboardTab() {
     h(
       'div',
       { style: STYLES.card },
-      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🏆 ICPC / CCPC 实时外榜排名查询'),
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '🏆 ICPC / CCPC 新赛制实时外榜渲染与查询'),
       h(
         'div',
         { style: STYLES.grid2 },
@@ -1003,7 +1038,7 @@ function ScoreboardTab() {
           { label: '赛事路径 / 关键词 / XCPCIO 链接（留空自动查进行中比赛）' },
           h('input', {
             style: STYLES.input,
-            placeholder: '如 icpc/51st/shanghai 或 厦门',
+            placeholder: '如 icpc/51st/shanghai 或 ccpc/12th/changchun',
             value: contestInput,
             onChange: (e) => setContestInput(e.target.value),
           }),
@@ -1016,6 +1051,24 @@ function ScoreboardTab() {
             placeholder: '如 上海交通大学 或 队员姓名',
             value: keyword,
             onChange: (e) => setKeyword(e.target.value),
+          }),
+        ),
+        h(
+          FieldLabel,
+          { label: '赛制展示模式' },
+          h(SelectInput, {
+            value: formatMode,
+            options: BOARD_FORMAT_OPTIONS,
+            onChange: (v) => setFormatMode(v),
+          }),
+        ),
+        h(
+          FieldLabel,
+          { label: '图片视觉主题' },
+          h(SelectInput, {
+            value: theme,
+            options: BOARD_THEME_OPTIONS,
+            onChange: (v) => setTheme(v),
           }),
         ),
       ),
@@ -1032,10 +1085,80 @@ function ScoreboardTab() {
           }),
           '仅显示正式队伍',
         ),
-        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void queryBoard(false) }, '查询榜单'),
+        h('button', { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void queryBoard(false) }, '查询并渲染榜单'),
         h('button', { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void queryBoard(true) }, '强制刷新'),
       ),
-      output ? h('pre', { style: STYLES.pre }, output) : null,
+      renderMeta
+        ? h(
+            'div',
+            { style: STYLES.rowWrap },
+            renderMeta.backend
+              ? h(
+                  Pill,
+                  { tone: 'green' },
+                  `图片导出成功 · ${renderMeta.backend} (${renderMeta.width}×${renderMeta.height}, ${renderMeta.durationMs}ms)`,
+                )
+              : renderMeta.error
+                ? h(Pill, { tone: 'amber' }, `图片导出回退纯文本：${renderMeta.error}`)
+                : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                className: previewMode === 'image' ? 'btn-primary' : 'btn-glass',
+                disabled: !imageDataUrl,
+                onClick: () => setPreviewMode('image'),
+              },
+              '图片预览',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: previewMode === 'html' ? 'btn-primary' : 'btn-glass',
+                disabled: !htmlPreview,
+                onClick: () => setPreviewMode('html'),
+              },
+              'HTML 网页预览',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: previewMode === 'text' ? 'btn-primary' : 'btn-glass',
+                disabled: !output,
+                onClick: () => setPreviewMode('text'),
+              },
+              '纯文本回退',
+            ),
+          )
+        : null,
+      previewMode === 'image' && imageDataUrl
+        ? h(
+            'div',
+            { style: { overflowX: 'auto', borderRadius: 12, border: '1px solid var(--border-color, rgba(148,163,184,0.22))', padding: 8 } },
+            h('img', {
+              src: imageDataUrl,
+              alt: 'ICPC / CCPC 实时榜单',
+              style: { display: 'block', maxWidth: '100%', height: 'auto', borderRadius: 8 },
+            }),
+          )
+        : previewMode === 'html' && htmlPreview
+          ? h('iframe', {
+              title: 'LuckyACM 榜单 HTML 预览',
+              srcDoc: htmlPreview,
+              sandbox: '',
+              style: {
+                width: '100%',
+                minHeight: 540,
+                border: '1px solid var(--border-color, rgba(148,163,184,0.25))',
+                borderRadius: 12,
+                background: '#fff',
+              },
+            })
+          : output
+            ? h('pre', { style: STYLES.pre }, output)
+            : null,
     ),
     h(
       'div',

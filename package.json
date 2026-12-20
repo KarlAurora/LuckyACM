@@ -92,6 +92,7 @@
       ],
       "optional": [
         "ai",
+        "puppeteer",
         "storage",
         "webuiServer"
       ],
