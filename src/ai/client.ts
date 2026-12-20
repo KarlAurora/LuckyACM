@@ -8,6 +8,12 @@ import type {
 } from '../types.js'
 import type { AcmHttpClient } from '../utils/http.js'
 import { formatErrorMessage } from '../utils/text.js'
+import {
+  ClaudeModelBlockedError,
+  assertNonClaudeAiTarget,
+  filterNonClaudeLlbotAiServices,
+  getClaudeBlockReason,
+} from './claude-guard.js'
 
 export interface AiCompletionResult {
   text: string
@@ -92,7 +98,7 @@ export class AcmAiClient {
     return this.aiProvider !== null
   }
 
-  listLlbotAiServices(): LLBotAiInfo[] {
+  private listRawLlbotAiServices(): LLBotAiInfo[] {
     if (!this.aiProvider) return []
     try {
       const list = this.aiProvider.list()
@@ -102,7 +108,20 @@ export class AcmAiClient {
     }
   }
 
+  listLlbotAiServices(): LLBotAiInfo[] {
+    return filterNonClaudeLlbotAiServices(this.listRawLlbotAiServices())
+  }
+
   isOpenAiConfigured(cfg = this.getAiConfig()): boolean {
+    if (
+      getClaudeBlockReason({
+        model: cfg.model,
+        endpoint: cfg.apiBaseUrl,
+        apiKey: cfg.apiKey,
+      })
+    ) {
+      return false
+    }
     const base = cfg.apiBaseUrl.trim()
     if (!base) return false
     if (isLoopbackUrl(base)) return true
@@ -111,7 +130,13 @@ export class AcmAiClient {
 
   getStatus(): AiBackendStatus {
     const cfg = this.getAiConfig()
-    const services = this.listLlbotAiServices()
+    const rawServices = this.listRawLlbotAiServices()
+    const services = filterNonClaudeLlbotAiServices(rawServices)
+    const openAiBlockReason = getClaudeBlockReason({
+      model: cfg.model,
+      endpoint: cfg.apiBaseUrl,
+      apiKey: cfg.apiKey,
+    })
     const isOpenAiConfigured = this.isOpenAiConfigured(cfg)
 
     let activeBackendLabel = '未检测到可用 AI 服务（请启用 LuckyGemini 或配置 OpenAI API Key）'
@@ -119,12 +144,24 @@ export class AcmAiClient {
 
     if ((cfg.providerSource === 'auto' || cfg.providerSource === 'llbot-ai') && this.hasLlbotAi) {
       const selectedAi =
-        cfg.aiModel.ai.trim() || this.aiProvider?.defaultName?.() || services[0]?.name || 'ctx.ai'
-      const matched = services.find((s) => s.name === selectedAi) ?? services[0]
+        cfg.aiModel.ai.trim() || this.aiProvider?.defaultName?.() || rawServices[0]?.name || 'ctx.ai'
+      const matchedRaw = rawServices.find((s) => s.name === selectedAi) ?? rawServices[0]
       const selectedModel =
-        cfg.aiModel.model.trim() || matched?.model || matched?.models?.[0] || '默认模型'
-      activeBackendLabel = `LLBot AI 服务 (${selectedAi} / ${selectedModel})`
-      isReady = true
+        cfg.aiModel.model.trim() || matchedRaw?.model || matchedRaw?.models?.[0] || ''
+      const llbotBlockReason = getClaudeBlockReason({
+        provider: selectedAi,
+        model: selectedModel,
+      })
+      if (llbotBlockReason) {
+        activeBackendLabel = `已阻断（MITNC-1.0）：${llbotBlockReason}`
+        isReady = false
+      } else {
+        activeBackendLabel = `LLBot AI 服务 (${selectedAi} / ${selectedModel || '默认模型'})`
+        isReady = true
+      }
+    } else if ((cfg.providerSource === 'auto' || cfg.providerSource === 'openai') && openAiBlockReason) {
+      activeBackendLabel = `已阻断（MITNC-1.0）：${openAiBlockReason}`
+      isReady = false
     } else if ((cfg.providerSource === 'auto' || cfg.providerSource === 'openai') && isOpenAiConfigured) {
       const modelLabel = cfg.model.trim() || '默认模型'
       activeBackendLabel = isLoopbackUrl(cfg.apiBaseUrl)
@@ -160,15 +197,23 @@ export class AcmAiClient {
     let llbotError: string | null = null
 
     if (cfg.providerSource === 'auto' || cfg.providerSource === 'llbot-ai') {
+      assertNonClaudeAiTarget({
+        provider: cfg.aiModel.ai,
+        model: cfg.aiModel.model,
+      })
       if (this.aiProvider) {
         const provider = this.aiProvider
         const selectedAi = cfg.aiModel.ai.trim() || undefined
         const selectedModel = cfg.aiModel.model.trim() || undefined
-        const services = this.listLlbotAiServices()
-        const resolvedAi = selectedAi || provider.defaultName?.() || services[0]?.name || 'ctx.ai'
-        const matchedService = services.find((s) => s.name === resolvedAi) ?? services[0]
+        const rawServices = this.listRawLlbotAiServices()
+        const resolvedAi = selectedAi || provider.defaultName?.() || rawServices[0]?.name || 'ctx.ai'
+        const matchedService = rawServices.find((s) => s.name === resolvedAi) ?? rawServices[0]
         const resolvedModel =
           selectedModel || matchedService?.model || matchedService?.models?.[0] || '默认模型'
+        assertNonClaudeAiTarget({
+          provider: resolvedAi,
+          model: selectedModel || matchedService?.model || matchedService?.models?.[0],
+        })
         // Give providers that natively enforce `options.timeout` (such as LuckyGemini's AgyDriver)
         // a brief grace window so they can terminate cleanly and record timeout metrics before aborting.
         const abortTimeoutMs = timeoutMs >= 5000 ? timeoutMs + PROVIDER_TIMEOUT_GRACE_MS : timeoutMs
@@ -187,6 +232,10 @@ export class AcmAiClient {
                 signal,
               }),
           )
+          assertNonClaudeAiTarget({
+            provider: res.ai,
+            model: res.model,
+          })
           const elapsedMs = Date.now() - startedAtMs
           const text = (res.text ?? '').trim()
           if (text) {
@@ -201,6 +250,9 @@ export class AcmAiClient {
             `ctx.ai 返回空响应 (service=${resolvedAi}, model=${resolvedModel}, elapsed=${elapsedMs}ms)`,
           )
         } catch (err) {
+          if (err instanceof ClaudeModelBlockedError) {
+            throw err
+          }
           const elapsedMs = Date.now() - startedAtMs
           const rawErr = formatErrorMessage(err)
           if (isTimeoutFailure(err, rawErr)) {
@@ -222,6 +274,12 @@ export class AcmAiClient {
       }
     }
 
+    assertNonClaudeAiTarget({
+      model: cfg.model,
+      endpoint: cfg.apiBaseUrl,
+      apiKey: cfg.apiKey,
+    })
+
     if (!this.isOpenAiConfigured(cfg)) {
       throw new Error(
         llbotError
@@ -231,6 +289,7 @@ export class AcmAiClient {
     }
 
     const endpoint = resolveChatCompletionsUrl(cfg.apiBaseUrl)
+    assertNonClaudeAiTarget({ endpoint })
     const headers: Record<string, string> = {}
     if (cfg.apiKey.trim()) {
       headers.Authorization = `Bearer ${cfg.apiKey.trim()}`
@@ -249,6 +308,8 @@ export class AcmAiClient {
       model?: string
       choices?: Array<{ message?: { content?: string } }>
     }>(endpoint, body, { headers, timeoutMs })
+
+    assertNonClaudeAiTarget({ model: data.model })
 
     const text = (data.choices?.[0]?.message?.content ?? '').trim()
     if (!text) {

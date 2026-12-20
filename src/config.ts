@@ -216,8 +216,9 @@ export const Config: Schema<PluginConfig> = Schema.object({
     imageScale: Schema.number()
       .min(1)
       .max(3)
-      .default(2)
-      .description('榜单图片渲染清晰度倍率（推荐 2x 高清）'),
+      .step(0.5)
+      .default(2.5)
+      .description('榜单图片渲染清晰度倍率（推荐 2.5~3x 超清）'),
     browserExecutablePath: Schema.string()
       .default('')
       .description('自定义 Chrome / Edge / Chromium 可执行文件路径（留空则优先使用 ctx.puppeteer 或自动探测本机浏览器）'),
@@ -330,7 +331,7 @@ export const Config: Schema<PluginConfig> = Schema.object({
       model: Schema.string().default('').description('模型 ID（留空则使用默认模型）'),
     })
       .role('ai-model')
-      .description('LuckyGemini / LLBot AI 服务模型选择'),
+      .description('LuckyGemini / LLBot AI 服务模型选择（已阻断 Claude / Anthropic 系列模型）'),
     apiBaseUrl: Schema.string()
       .default('https://api.openai.com/v1')
       .description('OpenAI 兼容接口地址（如 https://api.openai.com/v1、本地桥 http://127.0.0.1:8789/v1）'),
@@ -340,7 +341,7 @@ export const Config: Schema<PluginConfig> = Schema.object({
       .description('OpenAI 兼容 API Key（使用 ctx.ai 或本地无鉴权桥时可留空）'),
     model: Schema.string()
       .default('gpt-4o-mini')
-      .description('内置 OpenAI 接口使用的模型名称'),
+      .description('内置 OpenAI 接口使用的模型名称（禁止使用 Claude / Anthropic 系列模型）'),
     temperature: Schema.number()
       .min(0)
       .max(1.5)
@@ -484,7 +485,7 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
           : 'auto',
       ccpcRevealScope: scoreboardRaw.ccpcRevealScope === 'official' ? 'official' : 'all',
       imageTheme: scoreboardRaw.imageTheme === 'dark' ? 'dark' : 'light',
-      imageScale: clampFloat(scoreboardRaw.imageScale, 2, 1, 3),
+      imageScale: clampFloat(scoreboardRaw.imageScale, 2.5, 1, 3),
       browserExecutablePath:
         typeof scoreboardRaw.browserExecutablePath === 'string'
           ? scoreboardRaw.browserExecutablePath.trim()

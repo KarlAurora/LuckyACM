@@ -47,6 +47,7 @@
 LuckyACM 会通过 Cordis 动态注入可选服务 `ctx.ai`：
 - 已启用 **LuckyGemini** 或 **`@luckylillia/plugin-aiprovider`** 时，**零配置自动对接**，无需重复填写 API Key；
 - 也可在 WebUI 插件设置中配置任意 **OpenAI 兼容接口**（支持无鉴权的本地桥接服务）作为备用或主引擎。
+- **MITNC-1.0 模型接入策略**：插件在 `ctx.ai` 与 OpenAI 兼容接口两端均阻断 Claude / Anthropic 模型、服务源、Anthropic API Key（`sk-ant-*`）及相关接口地址的接入。
 
 ## 开发、测试与安装
 
@@ -93,4 +94,4 @@ npm run build
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`) — 详见 [LICENSE](./LICENSE)。

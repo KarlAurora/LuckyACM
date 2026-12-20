@@ -3,7 +3,7 @@
   "version": "0.1.1",
   "description": "ACM/ICPC/CCPC 竞赛日程提醒、实时外榜查榜、每日一题推送（OJ题库/AI出题与群聊AI配置）及 AI 做法判定的 LuckyLilliaBot 插件",
   "author": "KarlAurora",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/KarlAurora/LuckyACM.git"
