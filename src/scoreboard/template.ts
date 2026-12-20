@@ -21,6 +21,13 @@ export interface RenderedScoreboardHtml {
   suggestedWidth: number
 }
 
+/**
+ * Compact portrait-friendly width optimized for QQ mobile & desktop viewing:
+ * keeps typography large and crisp even in QQ's 720px compressed preview while
+ * exporting at 2.5x–3x Retina DPI (~2100px+ wide) for sharp full-size inspection.
+ */
+const CANVAS_WIDTH = 840
+
 const MEDAL_LABEL: Record<MedalKind, { icon: string; name: string }> = {
   gold: { icon: '🥇', name: '金' },
   silver: { icon: '🥈', name: '银' },
@@ -54,7 +61,7 @@ function formatPenaltyDisplay(
     const ss = safe % 60
     return `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
   }
-  return String(team.penaltyMin)
+  return `${team.penaltyMin} 分`
 }
 
 function describePenaltyRule(snapshot: XcpcioBoardSnapshot): string {
@@ -77,6 +84,9 @@ function renderStatusBadge(snapshot: XcpcioBoardSnapshot): string {
   }
   if (snapshot.contest.status === 'upcoming') {
     return '<span class="pill pill-upcoming">⏳ 未开始</span>'
+  }
+  if (snapshot.isFrozen) {
+    return '<span class="pill pill-frozen">❄ 已结束 · 待滚榜</span>'
   }
   return '<span class="pill pill-finished">🏁 已结束</span>'
 }
@@ -138,66 +148,20 @@ function renderProgressBar(snapshot: XcpcioBoardSnapshot): string {
   `
 }
 
-function renderProblemCell(
-  cell: XcpcioProblemStatus | undefined,
-  options: { isHiddenSlot?: boolean } = {},
-): string {
-  if (!cell) {
-    return '<td class="pcell pcell-empty"><span class="empty-dot">·</span></td>'
-  }
-  const hiddenTag = options.isHiddenSlot ? '<span class="hidden-q">?</span>' : ''
-
-  if (cell.solved) {
-    const triesText = cell.wrongAttempts > 0 ? `+${cell.wrongAttempts}` : '+'
-    const fbClass = cell.isFirstBlood ? 'pcell-fb' : 'pcell-ac'
-    const fbStar = cell.isFirstBlood ? '<span class="fb-star">★</span>' : ''
-    const timeText = cell.solvedTimeMin !== null ? String(cell.solvedTimeMin) : ''
-    return `
-      <td class="pcell ${fbClass}${options.isHiddenSlot ? ' pcell-hidden' : ''}">
-        ${hiddenTag}
-        <div class="pcell-main">${escapeHtml(triesText)}${fbStar}</div>
-        <div class="pcell-sub">${escapeHtml(timeText)}</div>
-      </td>
-    `
-  }
-
-  if (cell.pendingAttempts > 0) {
-    const label =
-      cell.wrongAttempts > 0
-        ? `-${cell.wrongAttempts}?${cell.pendingAttempts}`
-        : `?${cell.pendingAttempts}`
-    return `
-      <td class="pcell pcell-pending${options.isHiddenSlot ? ' pcell-hidden' : ''}">
-        ${hiddenTag}
-        <div class="pcell-main">${escapeHtml(label)}</div>
-        <div class="pcell-sub">待测</div>
-      </td>
-    `
-  }
-
-  if (cell.wrongAttempts > 0) {
-    return `
-      <td class="pcell pcell-wa${options.isHiddenSlot ? ' pcell-hidden' : ''}">
-        ${hiddenTag}
-        <div class="pcell-main">-${escapeHtml(cell.wrongAttempts)}</div>
-      </td>
-    `
-  }
-
-  return `<td class="pcell pcell-empty${options.isHiddenSlot ? ' pcell-hidden' : ''}"><span class="empty-dot">·</span></td>`
-}
-
-function renderCcpcTopBar(result: ScoreboardQueryResult): string {
+function renderProblemOverviewBar(result: ScoreboardQueryResult): string {
   const { snapshot, view } = result
-  if (!view.ccpcNewActive || snapshot.problems.length === 0) return ''
+  if (snapshot.problems.length === 0) return ''
 
+  const isCcpcNew = view.ccpcNewActive
   const revealedSet = new Set(view.revealedIndices)
   const denom = Math.max(1, snapshot.totalTeams)
+  const order = isCcpcNew ? view.topBarOrder : snapshot.problems.map((_, i) => i)
 
-  const chips = view.topBarOrder
+  const chips = order
     .map((pIdx) => {
       const p = snapshot.problems[pIdx]
-      const isRevealed = revealedSet.has(pIdx)
+      const isMasked = p.label === '?' || p.label === ''
+      const isRevealed = isCcpcNew ? revealedSet.has(pIdx) : !isMasked
       const safeBg = isRevealed ? sanitizeCssColor(p.balloonBg) : undefined
       const safeFg = isRevealed ? sanitizeCssColor(p.balloonFg) : undefined
       const ratioPct = Math.min(100, Math.round((p.solvedTeams / denom) * 100))
@@ -208,266 +172,254 @@ function renderCcpcTopBar(result: ScoreboardQueryResult): string {
           ? `background:${safeBg};color:${safeFg ?? '#0f172a'};`
           : ''
         return `
-          <div class="top-chip chip-revealed">
-            <div class="chip-head">
-              <span class="chip-label" style="${badgeStyle}">${escapeHtml(p.label)}</span>
-              <span class="chip-stat">${p.solvedTeams}/${p.totalSubmissions}</span>
+          <div class="ov-chip ov-revealed">
+            <div class="ov-head">
+              <span class="ov-label" style="${badgeStyle}">${escapeHtml(p.label)}</span>
+              <span class="ov-stat">${p.solvedTeams}/${p.totalSubmissions}</span>
             </div>
-            <div class="chip-bar"><span style="width:${ratioPct}%"></span></div>
+            <div class="ov-bar"><span style="width:${ratioPct}%"></span></div>
           </div>
         `
       }
 
       return `
-        <div class="top-chip chip-hidden">
-          <div class="chip-head">
-            <span class="chip-label chip-label-hidden">?</span>
-            <span class="chip-stat">${p.solvedTeams}/${p.totalSubmissions}</span>
+        <div class="ov-chip ov-hidden">
+          <div class="ov-head">
+            <span class="ov-label ov-label-hidden">?</span>
+            <span class="ov-stat">${p.solvedTeams}/${p.totalSubmissions}</span>
           </div>
-          <div class="chip-bar chip-bar-hidden"><span style="width:${revealPct}%"></span></div>
+          <div class="ov-bar ov-bar-hidden"><span style="width:${revealPct}%"></span></div>
         </div>
       `
     })
     .join('')
 
+  const titleText = isCcpcNew
+    ? '📊 CCPC 新赛制 · 顶部题号动态栏'
+    : '📊 各题过题概览（过题队数 / 有效提交数）'
+  const hintText = isCcpcNew
+    ? `按实时过题数降序 · 达 ${view.revealThreshold} 队 AC 揭示题号与气球色（已揭示 ${view.revealedIndices.length}/${snapshot.problems.length}）`
+    : `共 ${snapshot.problems.length} 题`
+
   return `
-    <div class="ccpc-topbar">
-      <div class="ccpc-topbar-title">
-        <span>📊 CCPC 新赛制 · 顶部题号动态栏</span>
-        <span class="ccpc-topbar-hint">按实时过题数降序 · 达 ${view.revealThreshold} 队 AC 揭示题号与气球色（已揭示 ${view.revealedIndices.length}/${snapshot.problems.length}）</span>
+    <div class="overview-bar ${isCcpcNew ? 'overview-ccpc' : ''}">
+      <div class="overview-title">
+        <span>${titleText}</span>
+        <span class="overview-hint">${escapeHtml(hintText)}</span>
       </div>
-      <div class="ccpc-topbar-grid">${chips}</div>
+      <div class="overview-grid">${chips}</div>
     </div>
   `
 }
 
-function renderRankCell(team: XcpcioTeamStanding): string {
+function renderTile(
+  cell: XcpcioProblemStatus | undefined,
+  options: {
+    displayLabel: string
+    balloonBg?: string
+    balloonFg?: string
+    isHidden?: boolean
+  },
+): string {
+  const safeBg = !options.isHidden ? sanitizeCssColor(options.balloonBg) : undefined
+  const safeFg = !options.isHidden ? sanitizeCssColor(options.balloonFg) : undefined
+  const badgeStyle = safeBg ? `background:${safeBg};color:${safeFg ?? '#0f172a'};` : ''
+  const labelBadge = `<span class="pt-badge ${options.isHidden ? 'pt-badge-hidden' : ''}" style="${badgeStyle}">${escapeHtml(options.displayLabel)}</span>`
+
+  if (!cell || (!cell.solved && cell.pendingAttempts === 0 && cell.wrongAttempts === 0)) {
+    return `
+      <div class="ptile pt-empty${options.isHidden ? ' pt-hidden' : ''}">
+        ${labelBadge}
+        <div class="pt-body"><span class="pt-dash">—</span></div>
+      </div>
+    `
+  }
+
+  if (cell.solved) {
+    const triesText = cell.wrongAttempts > 0 ? `+${cell.wrongAttempts}` : '+'
+    const fbClass = cell.isFirstBlood ? 'pt-fb' : 'pt-ac'
+    const fbStar = cell.isFirstBlood ? '<span class="fb-star">★</span>' : ''
+    const timeText = cell.solvedTimeMin !== null ? `${cell.solvedTimeMin}` : ''
+    return `
+      <div class="ptile ${fbClass}${options.isHidden ? ' pt-hidden' : ''}">
+        ${labelBadge}
+        <div class="pt-body">
+          <div class="pt-main">${escapeHtml(triesText)}${fbStar}</div>
+          <div class="pt-sub">${escapeHtml(timeText)}m</div>
+        </div>
+      </div>
+    `
+  }
+
+  if (cell.pendingAttempts > 0) {
+    const label =
+      cell.wrongAttempts > 0
+        ? `-${cell.wrongAttempts}?${cell.pendingAttempts}`
+        : `?${cell.pendingAttempts}`
+    return `
+      <div class="ptile pt-pending${options.isHidden ? ' pt-hidden' : ''}">
+        ${labelBadge}
+        <div class="pt-body">
+          <div class="pt-main">${escapeHtml(label)}</div>
+          <div class="pt-sub">待测</div>
+        </div>
+      </div>
+    `
+  }
+
+  return `
+    <div class="ptile pt-wa${options.isHidden ? ' pt-hidden' : ''}">
+      ${labelBadge}
+      <div class="pt-body">
+        <div class="pt-main">-${escapeHtml(cell.wrongAttempts)}</div>
+      </div>
+    </div>
+  `
+}
+
+function renderTeamCard(
+  team: XcpcioTeamStanding,
+  result: ScoreboardQueryResult,
+): string {
+  const { snapshot, view } = result
   const medalInfo = team.medal ? MEDAL_LABEL[team.medal] : null
-  const medalClass = team.medal ? `medal-${team.medal}` : ''
+  const medalClass = team.medal ? `tc-medal-${team.medal}` : ''
 
   const primaryRank =
     team.officialRank !== null
-      ? `<span class="rank-num">${team.officialRank}</span>`
+      ? `<span class="rank-num">#${team.officialRank}</span>`
       : '<span class="rank-star">★</span>'
 
-  const badges: string[] = []
+  const rankBadges: string[] = []
   if (medalInfo) {
-    badges.push(`<span class="mini-badge badge-${team.medal}">${medalInfo.icon}${medalInfo.name}</span>`)
+    rankBadges.push(`<span class="mini-badge badge-${team.medal}">${medalInfo.icon}${medalInfo.name}</span>`)
   }
   if (!team.isOfficial) {
-    badges.push('<span class="mini-badge badge-star">打星</span>')
-    badges.push(`<span class="mini-badge badge-neutral">总#${team.rank}</span>`)
+    rankBadges.push('<span class="mini-badge badge-star">打星</span>')
+    rankBadges.push(`<span class="mini-badge badge-neutral">总#${team.rank}</span>`)
   } else if (team.officialRank !== null && team.rank !== team.officialRank) {
-    badges.push(`<span class="mini-badge badge-neutral">总#${team.rank}</span>`)
+    rankBadges.push(`<span class="mini-badge badge-neutral">总#${team.rank}</span>`)
   }
   if (team.schoolRank !== null) {
-    badges.push(`<span class="mini-badge badge-school">校#${team.schoolRank}</span>`)
+    rankBadges.push(`<span class="mini-badge badge-school">校#${team.schoolRank}</span>`)
   }
 
-  return `
-    <td class="col-rank ${medalClass}">
-      <div class="rank-top">${primaryRank}</div>
-      ${badges.length > 0 ? `<div class="rank-badges">${badges.join('')}</div>` : ''}
-    </td>
-  `
-}
-
-function renderTeamCell(team: XcpcioTeamStanding): string {
-  const flags: string[] = []
-  if (team.isGirl) {
-    flags.push('<span class="team-flag flag-girl">女队</span>')
-  }
-  const orgLine = team.organization
-    ? `<div class="team-org">${escapeHtml(team.organization)}</div>`
+  const teamFlags = team.isGirl ? '<span class="team-flag flag-girl">女队</span>' : ''
+  const orgHtml = team.organization
+    ? `<span class="team-org">${escapeHtml(team.organization)}</span>`
     : ''
-  const memberLine =
+  const membersHtml =
     team.members.length > 0
-      ? `<div class="team-members">${escapeHtml(team.members.join(' · '))}</div>`
+      ? `<span class="team-members">${escapeHtml(team.members.join(' · '))}</span>`
+      : ''
+  const metaSubRow =
+    orgHtml || membersHtml
+      ? `<div class="team-subline">${orgHtml}${orgHtml && membersHtml ? '<span class="sub-sep">·</span>' : ''}${membersHtml}</div>`
       : ''
 
-  return `
-    <td class="col-team">
-      <div class="team-name-row">
-        <span class="team-name">${escapeHtml(team.name)}</span>
-        ${flags.join('')}
-      </div>
-      ${orgLine}
-      ${memberLine}
-    </td>
-  `
-}
+  const pendingPill =
+    team.pendingCount > 0 ? `<span class="pen-pending">?${team.pendingCount} 待测</span>` : ''
 
-function renderClassicTable(result: ScoreboardQueryResult): string {
-  const { snapshot, matchedTeams } = result
-  const denom = Math.max(1, snapshot.totalTeams)
-
-  const problemHeaders = snapshot.problems
-    .map((p) => {
-      const isMasked = p.label === '?' || p.label === ''
-      const safeBg = !isMasked ? sanitizeCssColor(p.balloonBg) : undefined
-      const safeFg = !isMasked ? sanitizeCssColor(p.balloonFg) : undefined
-      const acPct = Math.min(100, Math.round((p.solvedTeams / denom) * 100))
-      const swatchStyle = safeBg
-        ? `background:${safeBg};color:${safeFg ?? '#0f172a'};`
-        : ''
-      return `
-        <th class="col-prob">
-          <div class="prob-head-badge ${isMasked ? 'prob-head-masked' : ''}" style="${swatchStyle}">${escapeHtml(isMasked ? '?' : p.label)}</div>
-          <div class="prob-head-stat">${p.solvedTeams}/${p.totalSubmissions}</div>
-          <div class="prob-head-bar"><span style="width:${acPct}%"></span></div>
-        </th>
-      `
-    })
-    .join('')
-
-  const rows = matchedTeams
-    .map((team, idx) => {
-      const cells = snapshot.problems
-        .map((_, pIdx) => renderProblemCell(team.problems[pIdx]))
+  let problemsHtml = ''
+  if (snapshot.problems.length > 0) {
+    if (!view.ccpcNewActive) {
+      const tiles = snapshot.problems
+        .map((p, idx) => {
+          const isMasked = p.label === '?' || p.label === ''
+          return renderTile(team.problems[idx], {
+            displayLabel: isMasked ? '?' : p.label,
+            balloonBg: isMasked ? undefined : p.balloonBg,
+            balloonFg: isMasked ? undefined : p.balloonFg,
+            isHidden: isMasked,
+          })
+        })
         .join('')
-      const rowClass = [
-        idx % 2 === 1 ? 'row-alt' : '',
-        !team.isOfficial ? 'row-unofficial' : '',
-      ]
-        .filter(Boolean)
-        .join(' ')
-      const pendingPill =
-        team.pendingCount > 0 ? `<div class="pen-pending">?${team.pendingCount} 待测</div>` : ''
-      return `
-        <tr class="${rowClass}">
-          ${renderRankCell(team)}
-          ${renderTeamCell(team)}
-          <td class="col-solved">${team.solved}</td>
-          <td class="col-penalty">
-            <div class="pen-val">${escapeHtml(formatPenaltyDisplay(team, snapshot.penaltyMode))}</div>
-            ${pendingPill}
-          </td>
-          ${cells}
-        </tr>
-      `
-    })
-    .join('')
-
-  return `
-    <table class="board-table">
-      <thead>
-        <tr>
-          <th class="col-rank-h">名次</th>
-          <th class="col-team-h">队伍 / 学校</th>
-          <th class="col-solved-h">过题</th>
-          <th class="col-penalty-h">罚时</th>
-          ${problemHeaders}
-        </tr>
-      </thead>
-      <tbody>${rows}</tbody>
-    </table>
-  `
-}
-
-function renderCcpcSplitTable(result: ScoreboardQueryResult): string {
-  const { snapshot, matchedTeams, view } = result
-  const denom = Math.max(1, snapshot.totalTeams)
-  const revealed = view.revealedIndices
-  const unrevealed = view.unrevealedIndices
-
-  // Determine how many hidden columns to show (show all if <= 14 total, else fit active hidden + 1)
-  let hiddenSlotCount = unrevealed.length
-  if (revealed.length + unrevealed.length > 15) {
-    let maxActive = 0
-    for (const team of matchedTeams) {
-      let active = 0
-      for (const idx of unrevealed) {
-        const cell = team.problems[idx]
-        if (cell && (cell.solved || cell.attempts > 0 || cell.wrongAttempts > 0 || cell.pendingAttempts > 0)) {
-          active += 1
-        }
-      }
-      if (active > maxActive) maxActive = active
-    }
-    hiddenSlotCount = Math.min(unrevealed.length, Math.max(4, maxActive + 1))
-  }
-
-  const revealedHeaders = revealed
-    .map((pIdx) => {
-      const p = snapshot.problems[pIdx]
-      const safeBg = sanitizeCssColor(p.balloonBg)
-      const safeFg = sanitizeCssColor(p.balloonFg)
-      const acPct = Math.min(100, Math.round((p.solvedTeams / denom) * 100))
-      const swatchStyle = safeBg
-        ? `background:${safeBg};color:${safeFg ?? '#0f172a'};`
-        : ''
-      return `
-        <th class="col-prob">
-          <div class="prob-head-badge" style="${swatchStyle}">${escapeHtml(p.label)}</div>
-          <div class="prob-head-stat">${p.solvedTeams}/${p.totalSubmissions}</div>
-          <div class="prob-head-bar"><span style="width:${acPct}%"></span></div>
-        </th>
-      `
-    })
-    .join('')
-
-  const hiddenHeader =
-    hiddenSlotCount > 0
-      ? `<th class="col-hidden-group" colspan="${hiddenSlotCount}">
-          <div class="hidden-group-title">未揭示题（共 ${unrevealed.length} 题 · 按各队 AC 时刻 → 最近提交序排列）</div>
-        </th>`
-      : ''
-
-  const rows = matchedTeams
-    .map((team, idx) => {
-      const revealedCells = revealed
-        .map((pIdx) => renderProblemCell(team.problems[pIdx]))
-        .join('')
-
-      const orderedHidden = orderTeamHiddenProblemsCcpc(team, unrevealed).slice(0, hiddenSlotCount)
-      const hiddenCells = orderedHidden
-        .map((item, hIdx) => {
-          const rendered = renderProblemCell(item.status, { isHiddenSlot: true })
-          return hIdx === 0 && revealed.length > 0
-            ? rendered.replace('class="pcell ', 'class="pcell hidden-divider ')
-            : rendered
+      problemsHtml = `<div class="pt-grid">${tiles}</div>`
+    } else {
+      // CCPC new format:
+      // 1) Revealed problems in ascending label order
+      const revealedTiles = view.revealedIndices
+        .map((pIdx) => {
+          const p = snapshot.problems[pIdx]
+          return renderTile(team.problems[pIdx], {
+            displayLabel: p.label,
+            balloonBg: p.balloonBg,
+            balloonFg: p.balloonFg,
+            isHidden: false,
+          })
         })
         .join('')
 
-      const rowClass = [
-        idx % 2 === 1 ? 'row-alt' : '',
-        !team.isOfficial ? 'row-unofficial' : '',
-      ]
-        .filter(Boolean)
-        .join(' ')
-      const pendingPill =
-        team.pendingCount > 0 ? `<div class="pen-pending">?${team.pendingCount} 待测</div>` : ''
+      // 2) Unrevealed problems in strict per-team Rule 3 order (AC time ASC -> last submit ASC -> untouched)
+      const orderedHidden = orderTeamHiddenProblemsCcpc(team, view.unrevealedIndices)
+      const activeHidden = orderedHidden.filter(
+        (item) =>
+          item.status.solved ||
+          item.status.pendingAttempts > 0 ||
+          item.status.wrongAttempts > 0,
+      )
+      const untouchedHiddenCount = orderedHidden.length - activeHidden.length
+      const hiddenTiles = activeHidden
+        .map((item) =>
+          renderTile(item.status, {
+            displayLabel: '?',
+            isHidden: true,
+          }),
+        )
+        .join('')
 
-      return `
-        <tr class="${rowClass}">
-          ${renderRankCell(team)}
-          ${renderTeamCell(team)}
-          <td class="col-solved">${team.solved}</td>
-          <td class="col-penalty">
-            <div class="pen-val">${escapeHtml(formatPenaltyDisplay(team, snapshot.penaltyMode))}</div>
-            ${pendingPill}
-          </td>
-          ${revealedCells}
-          ${hiddenCells}
-        </tr>
-      `
-    })
-    .join('')
+      const revealedGridClass = view.revealedIndices.length === 8 ? 'pt-grid pt-cols-8' : 'pt-grid'
+      const revealedSection =
+        view.revealedIndices.length > 0
+          ? `<div class="ccpc-sec">
+              <div class="ccpc-sec-label">已揭示题</div>
+              <div class="${revealedGridClass}">${revealedTiles}</div>
+            </div>`
+          : ''
+
+      const hiddenGridClass = activeHidden.length === 8 ? 'pt-grid pt-cols-8' : 'pt-grid'
+      const hiddenSection =
+        view.unrevealedIndices.length > 0
+          ? `<div class="ccpc-sec ccpc-sec-hidden">
+              <div class="ccpc-sec-label ccpc-sec-label-hidden">
+                <span>未揭示题（按 AC 时刻 → 最近提交序）</span>
+                ${untouchedHiddenCount > 0 ? `<span class="untouched-note">${activeHidden.length > 0 ? `其余 ${untouchedHiddenCount} 题未提交` : `${untouchedHiddenCount} 题均未提交`}</span>` : ''}
+              </div>
+              ${activeHidden.length > 0 ? `<div class="${hiddenGridClass}">${hiddenTiles}</div>` : ''}
+            </div>`
+          : ''
+
+      problemsHtml = `<div class="ccpc-team-sections">${revealedSection}${hiddenSection}</div>`
+    }
+  }
 
   return `
-    <table class="board-table">
-      <thead>
-        <tr>
-          <th class="col-rank-h">名次</th>
-          <th class="col-team-h">队伍 / 学校</th>
-          <th class="col-solved-h">过题</th>
-          <th class="col-penalty-h">罚时</th>
-          ${revealedHeaders}
-          ${hiddenHeader}
-        </tr>
-      </thead>
-      <tbody>${rows}</tbody>
-    </table>
+    <article class="team-card ${medalClass}${!team.isOfficial ? ' tc-unofficial' : ''}">
+      <div class="tc-top">
+        <div class="tc-rank">
+          <div class="rank-top">${primaryRank}</div>
+          ${rankBadges.length > 0 ? `<div class="rank-badges">${rankBadges.join('')}</div>` : ''}
+        </div>
+        <div class="tc-info">
+          <div class="team-name-row">
+            <span class="team-name">${escapeHtml(team.name)}</span>
+            ${teamFlags}
+          </div>
+          ${metaSubRow}
+        </div>
+        <div class="tc-score">
+          <div class="score-solved">
+            <span class="solved-num">${team.solved}</span>
+            <span class="solved-unit">题</span>
+          </div>
+          <div class="score-penalty">
+            <span class="pen-val">${escapeHtml(formatPenaltyDisplay(team, snapshot.penaltyMode))}</span>
+            ${pendingPill}
+          </div>
+        </div>
+      </div>
+      ${problemsHtml}
+    </article>
   `
 }
 
@@ -519,17 +471,15 @@ function renderContestCard(
     filterBanner = `<div class="filter-bar">${parts.join(' ')}</div>`
   }
 
-  let bodyHtml: string
-  if (matchedTeams.length === 0) {
-    bodyHtml = `
-      <div class="empty-state">
-        <div class="empty-title">未找到匹配的队伍</div>
-        <div class="empty-desc">${keyword ? `当前榜单中没有匹配「${escapeHtml(keyword)}」的队伍、学校或选手。` : '当前榜单暂无队伍记录。'}</div>
-      </div>
-    `
-  } else {
-    bodyHtml = view.ccpcNewActive ? renderCcpcSplitTable(result) : renderClassicTable(result)
-  }
+  const bodyHtml =
+    matchedTeams.length === 0
+      ? `
+        <div class="empty-state">
+          <div class="empty-title">未找到匹配的队伍</div>
+          <div class="empty-desc">${keyword ? `当前榜单中没有匹配「${escapeHtml(keyword)}」的队伍、学校或选手。` : '当前榜单暂无队伍记录。'}</div>
+        </div>
+      `
+      : `<div class="team-list">${matchedTeams.map((team) => renderTeamCard(team, result)).join('')}</div>`
 
   const truncationNote =
     totalMatched > matchedTeams.length
@@ -552,8 +502,8 @@ function renderContestCard(
         ${renderProgressBar(snapshot)}
         ${filterBanner}
       </header>
-      ${renderCcpcTopBar(result)}
-      <div class="table-wrap">${bodyHtml}</div>
+      ${renderProblemOverviewBar(result)}
+      <div class="board-body">${bodyHtml}</div>
       ${truncationNote}
       <footer class="card-footer">
         <div class="legend">
@@ -561,10 +511,10 @@ function renderContestCard(
           <span class="leg-item"><i class="swatch sw-ac"></i>通过(AC)</span>
           <span class="leg-item"><i class="swatch sw-pending"></i>封榜待测(?)</span>
           <span class="leg-item"><i class="swatch sw-wa"></i>未通过(-)</span>
-          ${view.ccpcNewActive ? '<span class="leg-item"><i class="swatch sw-hidden"></i>未揭示题号(?)</span>' : ''}
+          ${view.ccpcNewActive ? '<span class="leg-item"><i class="swatch sw-hidden"></i>未揭示题(?)</span>' : ''}
         </div>
         <div class="footer-right">
-          <span>更新：${escapeHtml(updatedLabel)}</span>
+          <span>更新 ${escapeHtml(updatedLabel)}</span>
           <span class="sep">·</span>
           <span>${escapeHtml(snapshot.contest.boardUrl)}</span>
         </div>
@@ -580,36 +530,36 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
     html, body {
       margin: 0;
       padding: 0;
-      background: ${isDark ? '#090e1a' : '#eef2f7'};
-      color: ${isDark ? '#e2e8f0' : '#0f172a'};
+      background: ${isDark ? '#090e1a' : '#eaf0f6'};
+      color: ${isDark ? '#f1f5f9' : '#0f172a'};
       font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", system-ui, -apple-system, sans-serif;
       -webkit-font-smoothing: antialiased;
     }
     #board-root {
       width: ${canvasWidth}px;
-      padding: 18px;
+      padding: 16px;
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 16px;
     }
     .contest-card {
       background: ${isDark ? '#111827' : '#ffffff'};
-      border: 1px solid ${isDark ? '#1f2937' : '#dce3ee'};
-      border-radius: 14px;
+      border: 1px solid ${isDark ? '#1f2937' : '#d5dfec'};
+      border-radius: 16px;
       overflow: hidden;
       box-shadow: ${isDark ? '0 10px 28px rgba(0,0,0,0.45)' : '0 8px 24px rgba(15,23,42,0.08)'};
     }
-    .accent-bar { height: 5px; width: 100%; background: linear-gradient(90deg, #4f46e5, #0ea5e9); }
+    .accent-bar { height: 6px; width: 100%; background: linear-gradient(90deg, #4f46e5, #0ea5e9); }
     .card-icpc .accent-bar { background: linear-gradient(90deg, #1d4ed8, #0284c7, #38bdf8); }
     .card-ccpc .accent-bar { background: linear-gradient(90deg, #b91c1c, #ea580c, #eab308); }
 
     .card-header {
-      padding: 16px 20px 14px;
+      padding: 18px 20px 16px;
       background: ${isDark ? 'linear-gradient(180deg, #162033 0%, #111827 100%)' : 'linear-gradient(180deg, #f8fafc 0%, #ffffff 100%)'};
-      border-bottom: 1px solid ${isDark ? '#1f2937' : '#e6ecf5'};
+      border-bottom: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'};
       display: flex;
       flex-direction: column;
-      gap: 9px;
+      gap: 10px;
     }
     .header-badges {
       display: flex;
@@ -618,11 +568,11 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
       gap: 8px;
     }
     .series-tag {
-      font-size: 11px;
+      font-size: 13px;
       font-weight: 800;
-      letter-spacing: 0.06em;
-      padding: 3px 9px;
-      border-radius: 6px;
+      letter-spacing: 0.05em;
+      padding: 3px 10px;
+      border-radius: 7px;
       color: #ffffff;
     }
     .series-icpc { background: #1d4ed8; }
@@ -632,64 +582,65 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
     .pill {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      font-size: 12px;
-      font-weight: 600;
-      padding: 2px 10px;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 3px 11px;
       border-radius: 999px;
     }
-    .pill-icpc { background: ${isDark ? 'rgba(37,99,235,0.22)' : '#dbeafe'}; color: ${isDark ? '#93c5fd' : '#1d4ed8'}; }
-    .pill-ccpc { background: ${isDark ? 'rgba(234,88,12,0.24)' : '#ffedd5'}; color: ${isDark ? '#fdba74' : '#c2410c'}; }
-    .pill-ccpc-new { background: ${isDark ? 'rgba(217,119,6,0.26)' : '#fef3c7'}; color: ${isDark ? '#fcd34d' : '#b45309'}; border: 1px solid ${isDark ? 'rgba(251,191,36,0.35)' : '#f59e0b'}; }
+    .pill-icpc { background: ${isDark ? 'rgba(37,99,235,0.25)' : '#dbeafe'}; color: ${isDark ? '#93c5fd' : '#1d4ed8'}; }
+    .pill-ccpc { background: ${isDark ? 'rgba(234,88,12,0.26)' : '#ffedd5'}; color: ${isDark ? '#fdba74' : '#c2410c'}; }
+    .pill-ccpc-new { background: ${isDark ? 'rgba(217,119,6,0.28)' : '#fef3c7'}; color: ${isDark ? '#fcd34d' : '#b45309'}; border: 1px solid ${isDark ? 'rgba(251,191,36,0.4)' : '#f59e0b'}; }
     .pill-ccpc-frozen { background: ${isDark ? 'rgba(14,165,233,0.24)' : '#e0f2fe'}; color: ${isDark ? '#7dd3fc' : '#0369a1'}; }
-    .pill-live { background: ${isDark ? 'rgba(16,185,129,0.22)' : '#dcfce7'}; color: ${isDark ? '#6ee7b7' : '#15803d'}; }
-    .pill-frozen { background: ${isDark ? 'rgba(59,130,246,0.24)' : '#dbeafe'}; color: ${isDark ? '#93c5fd' : '#1d4ed8'}; }
-    .pill-upcoming { background: ${isDark ? 'rgba(245,158,11,0.2)' : '#fef3c7'}; color: ${isDark ? '#fcd34d' : '#b45309'}; }
-    .pill-finished { background: ${isDark ? 'rgba(148,163,184,0.2)' : '#e2e8f0'}; color: ${isDark ? '#cbd5e1' : '#334155'}; }
+    .pill-live { background: ${isDark ? 'rgba(16,185,129,0.24)' : '#dcfce7'}; color: ${isDark ? '#6ee7b7' : '#15803d'}; }
+    .pill-frozen { background: ${isDark ? 'rgba(59,130,246,0.26)' : '#dbeafe'}; color: ${isDark ? '#93c5fd' : '#1d4ed8'}; }
+    .pill-upcoming { background: ${isDark ? 'rgba(245,158,11,0.22)' : '#fef3c7'}; color: ${isDark ? '#fcd34d' : '#b45309'}; }
+    .pill-finished { background: ${isDark ? 'rgba(148,163,184,0.22)' : '#e2e8f0'}; color: ${isDark ? '#cbd5e1' : '#334155'}; }
     .live-dot {
-      width: 7px;
-      height: 7px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: #10b981;
       display: inline-block;
     }
 
     .contest-title {
-      font-size: 20px;
+      font-size: 23px;
       font-weight: 800;
-      line-height: 1.3;
+      line-height: 1.32;
       color: ${isDark ? '#f8fafc' : '#0f172a'};
     }
     .meta-strip {
       display: flex;
       flex-wrap: wrap;
-      gap: 7px;
+      gap: 8px;
     }
     .meta-chip {
-      font-size: 12px;
+      font-size: 13.5px;
       color: ${isDark ? '#cbd5e1' : '#475569'};
-      background: ${isDark ? 'rgba(30,41,59,0.85)' : '#f1f5f9'};
-      border: 1px solid ${isDark ? '#273549' : '#e2e8f0'};
-      border-radius: 7px;
-      padding: 3px 9px;
+      background: ${isDark ? 'rgba(30,41,59,0.9)' : '#f1f5f9'};
+      border: 1px solid ${isDark ? '#334155' : '#dce4ef'};
+      border-radius: 8px;
+      padding: 4px 10px;
     }
     .meta-chip b { color: ${isDark ? '#f8fafc' : '#0f172a'}; font-weight: 700; }
     .meta-chip-ccpc {
-      background: ${isDark ? 'rgba(180,83,9,0.2)' : '#fffbeb'};
-      border-color: ${isDark ? 'rgba(245,158,11,0.35)' : '#fcd34d'};
+      background: ${isDark ? 'rgba(180,83,9,0.22)' : '#fffbeb'};
+      border-color: ${isDark ? 'rgba(245,158,11,0.4)' : '#fcd34d'};
     }
 
-    .progress-wrap { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+    .progress-wrap { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
     .progress-meta {
       display: flex;
       justify-content: space-between;
-      font-size: 11.5px;
+      font-size: 12.5px;
+      font-weight: 600;
       color: ${isDark ? '#94a3b8' : '#64748b'};
       font-variant-numeric: tabular-nums;
     }
     .progress-track {
       position: relative;
-      height: 7px;
+      height: 8px;
       border-radius: 999px;
       background: ${isDark ? '#1e293b' : '#e2e8f0'};
       overflow: hidden;
@@ -699,7 +650,7 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
       right: 0;
       top: 0;
       bottom: 0;
-      background: ${isDark ? 'rgba(56,189,248,0.28)' : 'rgba(59,130,246,0.22)'};
+      background: ${isDark ? 'rgba(56,189,248,0.3)' : 'rgba(59,130,246,0.25)'};
     }
     .progress-fill {
       position: relative;
@@ -716,423 +667,479 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
       align-items: center;
       flex-wrap: wrap;
       gap: 8px;
-      font-size: 12.5px;
-      color: ${isDark ? '#cbd5e1' : '#334155'};
-      background: ${isDark ? 'rgba(59,130,246,0.14)' : '#eff6ff'};
-      border: 1px solid ${isDark ? 'rgba(59,130,246,0.3)' : '#bfdbfe'};
-      border-radius: 8px;
-      padding: 6px 11px;
+      font-size: 14px;
+      color: ${isDark ? '#e2e8f0' : '#1e293b'};
+      background: ${isDark ? 'rgba(59,130,246,0.16)' : '#eff6ff'};
+      border: 1px solid ${isDark ? 'rgba(59,130,246,0.36)' : '#bfdbfe'};
+      border-radius: 9px;
+      padding: 7px 12px;
     }
     .filter-pill {
-      font-size: 11px;
+      font-size: 12px;
       font-weight: 700;
-      padding: 1px 8px;
+      padding: 2px 9px;
       border-radius: 999px;
       background: ${isDark ? '#1d4ed8' : '#2563eb'};
       color: #ffffff;
     }
 
-    .ccpc-topbar {
-      padding: 12px 20px;
-      background: ${isDark ? '#0f172a' : '#fffaf3'};
-      border-bottom: 1px solid ${isDark ? '#1f2937' : '#fde68a'};
+    .overview-bar {
+      padding: 13px 20px;
+      background: ${isDark ? '#0f172a' : '#f8fafc'};
+      border-bottom: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'};
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 9px;
     }
-    .ccpc-topbar-title {
+    .overview-ccpc {
+      background: ${isDark ? '#131b2c' : '#fffaf3'};
+      border-bottom-color: ${isDark ? '#334155' : '#fde68a'};
+    }
+    .overview-title {
       display: flex;
       justify-content: space-between;
       align-items: baseline;
       flex-wrap: wrap;
       gap: 8px;
-      font-size: 12.5px;
+      font-size: 13.5px;
       font-weight: 700;
+      color: ${isDark ? '#e2e8f0' : '#334155'};
+    }
+    .overview-ccpc .overview-title {
       color: ${isDark ? '#fcd34d' : '#9a3412'};
     }
-    .ccpc-topbar-hint {
-      font-size: 11.5px;
+    .overview-hint {
+      font-size: 12px;
       font-weight: 500;
-      color: ${isDark ? '#94a3b8' : '#78716c'};
+      color: ${isDark ? '#94a3b8' : '#64748b'};
     }
-    .ccpc-topbar-grid {
+    .overview-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
-      gap: 6px;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 7px;
     }
-    .top-chip {
-      min-width: 0;
-      padding: 5px 7px;
+    .ov-chip {
+      padding: 6px 8px;
       border-radius: 8px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
     }
-    .chip-revealed {
+    .ov-revealed {
       background: ${isDark ? '#1e293b' : '#ffffff'};
-      border: 1px solid ${isDark ? '#334155' : '#e2e8f0'};
+      border: 1px solid ${isDark ? '#334155' : '#dbe3ee'};
     }
-    .chip-hidden {
-      background: ${isDark ? 'rgba(30,41,59,0.5)' : '#f8fafc'};
-      border: 1px dashed ${isDark ? '#475569' : '#cbd5e1'};
+    .ov-hidden {
+      background: ${isDark ? 'rgba(30,41,59,0.55)' : '#f8fafc'};
+      border: 1.5px dashed ${isDark ? '#475569' : '#cbd5e1'};
     }
-    .chip-head {
+    .ov-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 4px;
     }
-    .chip-label {
+    .ov-label {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 22px;
-      height: 20px;
+      min-width: 24px;
+      height: 22px;
       padding: 0 5px;
       border-radius: 5px;
-      font-size: 12px;
-      font-weight: 800;
-      background: ${isDark ? '#334155' : '#e2e8f0'};
-      color: ${isDark ? '#f8fafc' : '#0f172a'};
-    }
-    .chip-label-hidden {
-      background: ${isDark ? '#334155' : '#e2e8f0'};
-      color: ${isDark ? '#94a3b8' : '#64748b'};
-    }
-    .chip-stat {
-      font-size: 11px;
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      color: ${isDark ? '#cbd5e1' : '#475569'};
-    }
-    .chip-bar {
-      height: 4px;
-      border-radius: 999px;
-      background: ${isDark ? '#334155' : '#e2e8f0'};
-      overflow: hidden;
-    }
-    .chip-bar span {
-      display: block;
-      height: 100%;
-      background: #10b981;
-      border-radius: 999px;
-    }
-    .chip-bar-hidden span {
-      background: #f59e0b;
-    }
-
-    .table-wrap { width: 100%; }
-    .board-table {
-      width: 100%;
-      border-collapse: collapse;
-      table-layout: fixed;
-    }
-    .board-table thead th {
-      padding: 9px 4px;
-      font-size: 12px;
-      font-weight: 700;
-      color: ${isDark ? '#cbd5e1' : '#334155'};
-      background: ${isDark ? '#162033' : '#f8fafc'};
-      border-bottom: 1.5px solid ${isDark ? '#273549' : '#cbd5e1'};
-      text-align: center;
-      vertical-align: middle;
-    }
-    .col-rank-h { width: 88px; }
-    .col-team-h { width: 256px; text-align: left !important; padding-left: 10px !important; }
-    .col-solved-h { width: 54px; }
-    .col-penalty-h { width: 76px; }
-    .col-prob { padding: 7px 3px !important; }
-
-    .prob-head-badge {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 26px;
-      height: 22px;
-      padding: 0 6px;
-      border-radius: 6px;
       font-size: 13px;
       font-weight: 800;
       background: ${isDark ? '#334155' : '#e2e8f0'};
       color: ${isDark ? '#f8fafc' : '#0f172a'};
       border: 1px solid rgba(15,23,42,0.12);
     }
-    .prob-head-masked {
-      background: ${isDark ? '#1e293b' : '#f1f5f9'} !important;
-      color: ${isDark ? '#94a3b8' : '#64748b'} !important;
+    .ov-label-hidden {
+      background: ${isDark ? '#334155' : '#e2e8f0'};
+      color: ${isDark ? '#94a3b8' : '#64748b'};
       border-style: dashed;
     }
-    .prob-head-stat {
-      margin-top: 3px;
-      font-size: 10.5px;
-      font-weight: 600;
+    .ov-stat {
+      font-size: 12px;
+      font-weight: 700;
       font-variant-numeric: tabular-nums;
-      color: ${isDark ? '#94a3b8' : '#64748b'};
+      color: ${isDark ? '#e2e8f0' : '#334155'};
     }
-    .prob-head-bar {
-      width: 78%;
-      height: 3px;
-      margin: 3px auto 0;
+    .ov-bar {
+      height: 4px;
       border-radius: 999px;
-      background: ${isDark ? '#1e293b' : '#e2e8f0'};
+      background: ${isDark ? '#334155' : '#e2e8f0'};
       overflow: hidden;
     }
-    .prob-head-bar span {
+    .ov-bar span {
       display: block;
       height: 100%;
       background: #10b981;
+      border-radius: 999px;
+    }
+    .ov-bar-hidden span {
+      background: #f59e0b;
     }
 
-    .col-hidden-group {
-      border-left: 2px dashed ${isDark ? '#475569' : '#cbd5e1'};
-      background: ${isDark ? '#131d30' : '#fffbeb'} !important;
-      padding: 8px 10px !important;
+    .board-body {
+      padding: 14px 18px 16px;
+      background: ${isDark ? '#0d1424' : '#f4f7fb'};
     }
-    .hidden-group-title {
-      font-size: 11.5px;
-      font-weight: 700;
-      color: ${isDark ? '#fcd34d' : '#b45309'};
+    .team-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
     }
-
-    .board-table tbody tr {
-      border-bottom: 1px solid ${isDark ? '#1f2937' : '#edf2f7'};
+    .team-card {
+      background: ${isDark ? '#141e30' : '#ffffff'};
+      border: 1px solid ${isDark ? '#243247' : '#d8e1ed'};
+      border-left: 5px solid ${isDark ? '#334155' : '#cbd5e1'};
+      border-radius: 12px;
+      padding: 12px 14px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
     }
-    .board-table tbody tr.row-alt {
-      background: ${isDark ? 'rgba(30,41,59,0.35)' : '#fafcff'};
-    }
-    .board-table tbody tr.row-unofficial {
-      opacity: 0.88;
-    }
-
-    .col-rank {
-      text-align: center;
-      padding: 8px 5px;
-      border-left: 4px solid transparent;
-      vertical-align: middle;
-    }
-    .col-rank.medal-gold {
+    .tc-medal-gold {
       border-left-color: #eab308;
-      background: ${isDark ? 'rgba(234,179,8,0.12)' : '#fefce8'};
+      background: ${isDark ? 'linear-gradient(90deg, rgba(234,179,8,0.12) 0%, #141e30 22%)' : 'linear-gradient(90deg, #fefce8 0%, #ffffff 18%)'};
     }
-    .col-rank.medal-silver {
+    .tc-medal-silver {
       border-left-color: #94a3b8;
-      background: ${isDark ? 'rgba(148,163,184,0.12)' : '#f8fafc'};
+      background: ${isDark ? 'linear-gradient(90deg, rgba(148,163,184,0.12) 0%, #141e30 22%)' : 'linear-gradient(90deg, #f8fafc 0%, #ffffff 18%)'};
     }
-    .col-rank.medal-bronze {
+    .tc-medal-bronze {
       border-left-color: #ea580c;
-      background: ${isDark ? 'rgba(234,88,12,0.12)' : '#fff7ed'};
+      background: ${isDark ? 'linear-gradient(90deg, rgba(234,88,12,0.12) 0%, #141e30 22%)' : 'linear-gradient(90deg, #fff7ed 0%, #ffffff 18%)'};
     }
-    .rank-top { line-height: 1.1; }
+    .tc-unofficial {
+      border-left-color: ${isDark ? '#64748b' : '#94a3b8'};
+    }
+
+    .tc-top {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .tc-rank {
+      min-width: 86px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .rank-top { line-height: 1.05; }
     .rank-num {
-      font-size: 17px;
+      font-size: 24px;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
       color: ${isDark ? '#f8fafc' : '#0f172a'};
     }
     .rank-star {
-      font-size: 15px;
+      font-size: 22px;
       font-weight: 800;
       color: ${isDark ? '#94a3b8' : '#64748b'};
     }
     .rank-badges {
-      margin-top: 3px;
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
-      gap: 3px;
+      gap: 4px;
     }
     .mini-badge {
-      font-size: 10px;
+      font-size: 11.5px;
       font-weight: 700;
-      padding: 1px 5px;
-      border-radius: 4px;
-      line-height: 1.3;
+      padding: 1px 6px;
+      border-radius: 5px;
+      line-height: 1.35;
     }
     .badge-gold { background: ${isDark ? 'rgba(234,179,8,0.28)' : '#fef08a'}; color: ${isDark ? '#fde047' : '#854d0e'}; }
-    .badge-silver { background: ${isDark ? 'rgba(148,163,184,0.26)' : '#e2e8f0'}; color: ${isDark ? '#e2e8f0' : '#334155'}; }
+    .badge-silver { background: ${isDark ? 'rgba(148,163,184,0.28)' : '#e2e8f0'}; color: ${isDark ? '#f1f5f9' : '#334155'}; }
     .badge-bronze { background: ${isDark ? 'rgba(234,88,12,0.28)' : '#fed7aa'}; color: ${isDark ? '#fdba74' : '#9a3412'}; }
-    .badge-school { background: ${isDark ? 'rgba(99,102,241,0.25)' : '#e0e7ff'}; color: ${isDark ? '#c7d2fe' : '#3730a3'}; }
-    .badge-star { background: ${isDark ? 'rgba(100,116,139,0.3)' : '#e2e8f0'}; color: ${isDark ? '#cbd5e1' : '#475569'}; }
-    .badge-neutral { background: ${isDark ? 'rgba(51,65,85,0.7)' : '#f1f5f9'}; color: ${isDark ? '#94a3b8' : '#64748b'}; }
+    .badge-school { background: ${isDark ? 'rgba(99,102,241,0.28)' : '#e0e7ff'}; color: ${isDark ? '#c7d2fe' : '#3730a3'}; }
+    .badge-star { background: ${isDark ? 'rgba(100,116,139,0.32)' : '#e2e8f0'}; color: ${isDark ? '#e2e8f0' : '#475569'}; }
+    .badge-neutral { background: ${isDark ? 'rgba(51,65,85,0.75)' : '#f1f5f9'}; color: ${isDark ? '#cbd5e1' : '#475569'}; }
 
-    .col-team {
-      padding: 8px 8px 8px 10px;
-      text-align: left;
-      vertical-align: middle;
-      overflow: hidden;
+    .tc-info {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
     }
     .team-name-row {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 7px;
       flex-wrap: wrap;
     }
     .team-name {
-      font-size: 13.5px;
-      font-weight: 700;
+      font-size: 19px;
+      font-weight: 800;
       color: ${isDark ? '#f8fafc' : '#0f172a'};
-      line-height: 1.3;
+      line-height: 1.25;
       word-break: break-word;
     }
     .team-flag {
-      font-size: 10px;
+      font-size: 12px;
       font-weight: 700;
-      padding: 1px 5px;
-      border-radius: 4px;
+      padding: 2px 7px;
+      border-radius: 5px;
       flex-shrink: 0;
     }
-    .flag-girl { background: ${isDark ? 'rgba(236,72,153,0.24)' : '#fce7f3'}; color: ${isDark ? '#f9a8d4' : '#be185d'}; }
-    .flag-unofficial { background: ${isDark ? 'rgba(148,163,184,0.22)' : '#e2e8f0'}; color: ${isDark ? '#cbd5e1' : '#475569'}; }
+    .flag-girl { background: ${isDark ? 'rgba(236,72,153,0.28)' : '#fce7f3'}; color: ${isDark ? '#f9a8d4' : '#be185d'}; }
+    .team-subline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      line-height: 1.35;
+    }
     .team-org {
-      margin-top: 2px;
-      font-size: 11.5px;
-      font-weight: 500;
-      color: ${isDark ? '#94a3b8' : '#475569'};
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      font-size: 14.5px;
+      font-weight: 600;
+      color: ${isDark ? '#cbd5e1' : '#334155'};
+    }
+    .sub-sep {
+      color: ${isDark ? '#475569' : '#94a3b8'};
+      font-weight: 700;
     }
     .team-members {
-      margin-top: 2px;
-      font-size: 10.5px;
-      color: ${isDark ? '#64748b' : '#94a3b8'};
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      font-size: 13.5px;
+      color: ${isDark ? '#94a3b8' : '#64748b'};
     }
 
-    .col-solved {
-      text-align: center;
-      font-size: 17px;
+    .tc-score {
+      min-width: 112px;
+      text-align: right;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 3px;
+      flex-shrink: 0;
+      padding-left: 12px;
+      border-left: 1px solid ${isDark ? '#243247' : '#e2e8f0'};
+    }
+    .score-solved {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 3px;
+      line-height: 1;
+    }
+    .solved-num {
+      font-size: 26px;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
       color: ${isDark ? '#f8fafc' : '#0f172a'};
-      vertical-align: middle;
-      border-left: 1px solid ${isDark ? '#1f2937' : '#edf2f7'};
     }
-    .col-penalty {
-      text-align: center;
-      vertical-align: middle;
-      padding: 6px 4px;
-      border-right: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'};
+    .solved-unit {
+      font-size: 13px;
+      font-weight: 700;
+      color: ${isDark ? '#94a3b8' : '#64748b'};
+    }
+    .score-penalty {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
     }
     .pen-val {
       font-family: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
-      font-size: 13px;
+      font-size: 14.5px;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
-      color: ${isDark ? '#e2e8f0' : '#334155'};
+      color: ${isDark ? '#cbd5e1' : '#334155'};
     }
     .pen-pending {
-      margin-top: 2px;
-      font-size: 10px;
+      font-size: 11.5px;
       font-weight: 700;
-      color: ${isDark ? '#93c5fd' : '#2563eb'};
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: ${isDark ? 'rgba(59,130,246,0.28)' : '#dbeafe'};
+      color: ${isDark ? '#93c5fd' : '#1d4ed8'};
     }
 
-    .pcell {
-      position: relative;
-      text-align: center;
-      vertical-align: middle;
-      padding: 5px 2px;
-      height: 50px;
-      border-left: 1px solid ${isDark ? '#1e293b' : '#edf2f7'};
+    .pt-grid {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .pt-grid.pt-cols-8 {
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 5px;
+    }
+    .pt-grid.pt-cols-8 .ptile {
+      padding: 5px 5px;
+      gap: 4px;
+    }
+    .pt-grid.pt-cols-8 .pt-badge {
+      width: 23px;
+      height: 23px;
+      font-size: 13px;
+    }
+    .pt-grid.pt-cols-8 .pt-main {
+      font-size: 14px;
+    }
+    .pt-grid.pt-cols-8 .pt-sub {
+      font-size: 11.5px;
+    }
+    .ptile {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 7px;
+      min-height: 44px;
+      border-radius: 8px;
+      border: 1px solid ${isDark ? '#243247' : '#e2e8f0'};
       font-variant-numeric: tabular-nums;
     }
-    .pcell.hidden-divider {
-      border-left: 2px dashed ${isDark ? '#475569' : '#cbd5e1'};
-    }
-    .pcell-main {
-      font-size: 13px;
+    .pt-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      font-size: 14px;
       font-weight: 800;
+      flex-shrink: 0;
+      background: ${isDark ? '#334155' : '#e2e8f0'};
+      color: ${isDark ? '#f8fafc' : '#0f172a'};
+      border: 1px solid rgba(15,23,42,0.14);
+    }
+    .pt-badge-hidden {
+      background: ${isDark ? '#1e293b' : '#f1f5f9'} !important;
+      color: ${isDark ? '#94a3b8' : '#64748b'} !important;
+      border: 1.5px dashed ${isDark ? '#64748b' : '#94a3b8'};
+    }
+    .pt-body {
+      flex: 1;
+      min-width: 0;
+      text-align: center;
       line-height: 1.15;
     }
-    .pcell-sub {
+    .pt-main {
+      font-size: 15px;
+      font-weight: 800;
+    }
+    .pt-sub {
       margin-top: 2px;
-      font-size: 10.5px;
-      font-weight: 600;
-      line-height: 1.1;
+      font-size: 12px;
+      font-weight: 700;
       opacity: 0.9;
     }
-    .pcell-fb {
-      background: ${isDark ? '#059669' : '#059669'};
+    .pt-fb {
+      background: #059669;
+      border-color: #047857;
       color: #ffffff;
     }
     .fb-star {
-      font-size: 10px;
+      font-size: 12px;
       margin-left: 1px;
       color: #fef08a;
     }
-    .pcell-ac {
+    .pt-ac {
       background: ${isDark ? 'rgba(16,185,129,0.22)' : '#dcfce7'};
+      border-color: ${isDark ? 'rgba(16,185,129,0.42)' : '#86efac'};
       color: ${isDark ? '#6ee7b7' : '#166534'};
     }
-    .pcell-pending {
+    .pt-pending {
       background: ${isDark ? 'rgba(59,130,246,0.26)' : '#dbeafe'};
+      border-color: ${isDark ? 'rgba(59,130,246,0.48)' : '#93c5fd'};
       color: ${isDark ? '#93c5fd' : '#1d4ed8'};
     }
-    .pcell-wa {
+    .pt-wa {
       background: ${isDark ? 'rgba(239,68,68,0.22)' : '#fee2e2'};
+      border-color: ${isDark ? 'rgba(239,68,68,0.42)' : '#fca5a5'};
       color: ${isDark ? '#fca5a5' : '#b91c1c'};
     }
-    .pcell-empty {
-      background: transparent;
+    .pt-empty {
+      background: ${isDark ? 'rgba(15,23,42,0.5)' : '#f8fafc'};
+      border-color: ${isDark ? '#1e293b' : '#e9eef5'};
     }
-    .empty-dot {
-      color: ${isDark ? '#334155' : '#cbd5e1'};
+    .pt-dash {
       font-size: 14px;
+      color: ${isDark ? '#475569' : '#cbd5e1'};
     }
-    .hidden-q {
-      position: absolute;
-      top: 2px;
-      right: 3px;
-      font-size: 9px;
-      font-weight: 800;
-      opacity: 0.55;
+
+    .ccpc-team-sections {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ccpc-sec {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ccpc-sec-hidden {
+      padding-top: 8px;
+      border-top: 1.5px dashed ${isDark ? '#334155' : '#cbd5e1'};
+    }
+    .ccpc-sec-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      color: ${isDark ? '#94a3b8' : '#475569'};
+    }
+    .ccpc-sec-label-hidden {
+      color: ${isDark ? '#fcd34d' : '#b45309'};
+    }
+    .untouched-note {
+      font-size: 12px;
+      font-weight: 600;
+      color: ${isDark ? '#94a3b8' : '#64748b'};
     }
 
     .empty-state {
-      padding: 36px 20px;
+      padding: 40px 20px;
       text-align: center;
+      background: ${isDark ? '#141e30' : '#ffffff'};
+      border-radius: 12px;
     }
     .empty-title {
-      font-size: 16px;
+      font-size: 18px;
       font-weight: 700;
-      color: ${isDark ? '#e2e8f0' : '#334155'};
+      color: ${isDark ? '#f1f5f9' : '#1e293b'};
     }
     .empty-desc {
-      margin-top: 6px;
-      font-size: 13px;
+      margin-top: 8px;
+      font-size: 14px;
       color: ${isDark ? '#94a3b8' : '#64748b'};
     }
 
     .truncation-bar {
-      padding: 8px 20px;
-      font-size: 12px;
+      padding: 10px 20px;
+      font-size: 13px;
+      font-weight: 600;
       text-align: center;
-      color: ${isDark ? '#94a3b8' : '#64748b'};
+      color: ${isDark ? '#cbd5e1' : '#475569'};
       background: ${isDark ? '#0f172a' : '#f8fafc'};
-      border-top: 1px solid ${isDark ? '#1f2937' : '#edf2f7'};
+      border-top: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'};
     }
     .truncation-bar code {
       font-family: "JetBrains Mono", Consolas, monospace;
       background: ${isDark ? '#1e293b' : '#e2e8f0'};
-      padding: 1px 5px;
+      padding: 2px 6px;
       border-radius: 4px;
       color: ${isDark ? '#f8fafc' : '#0f172a'};
     }
 
     .card-footer {
-      padding: 10px 20px;
+      padding: 12px 20px;
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       gap: 10px;
-      font-size: 11.5px;
+      font-size: 12.5px;
       color: ${isDark ? '#94a3b8' : '#64748b'};
       background: ${isDark ? '#0d1424' : '#f8fafc'};
-      border-top: 1px solid ${isDark ? '#1f2937' : '#e6ecf5'};
+      border-top: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'};
     }
     .legend {
       display: flex;
@@ -1144,18 +1151,18 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      font-weight: 500;
+      font-weight: 600;
     }
     .swatch {
       display: inline-block;
-      width: 11px;
-      height: 11px;
+      width: 12px;
+      height: 12px;
       border-radius: 3px;
     }
     .sw-fb { background: #059669; }
-    .sw-ac { background: ${isDark ? 'rgba(16,185,129,0.45)' : '#86efac'}; }
-    .sw-pending { background: ${isDark ? 'rgba(59,130,246,0.55)' : '#93c5fd'}; }
-    .sw-wa { background: ${isDark ? 'rgba(239,68,68,0.45)' : '#fca5a5'}; }
+    .sw-ac { background: ${isDark ? 'rgba(16,185,129,0.5)' : '#86efac'}; }
+    .sw-pending { background: ${isDark ? 'rgba(59,130,246,0.6)' : '#93c5fd'}; }
+    .sw-wa { background: ${isDark ? 'rgba(239,68,68,0.5)' : '#fca5a5'}; }
     .sw-hidden { background: transparent; border: 1.5px dashed ${isDark ? '#64748b' : '#94a3b8'}; }
     .footer-right {
       display: flex;
@@ -1170,7 +1177,7 @@ function buildStyles(theme: ScoreboardTheme, canvasWidth: number): string {
 
 /**
  * Renders one or more ICPC / CCPC scoreboard query results into a self-contained,
- * CSP-hardened HTML document ready for headless PNG export or WebUI iframe preview.
+ * CSP-hardened portrait-friendly HTML document ready for high-DPI PNG export.
  */
 export function renderScoreboardHtml(
   results: ScoreboardQueryResult[],
@@ -1178,15 +1185,7 @@ export function renderScoreboardHtml(
 ): RenderedScoreboardHtml {
   const theme: ScoreboardTheme = options.theme === 'dark' ? 'dark' : 'light'
   const timeZone = options.timeZone ?? 'Asia/Shanghai'
-
-  let maxCols = 0
-  for (const res of results) {
-    const count = res.snapshot.problems.length
-    if (count > maxCols) maxCols = count
-  }
-
-  const perColWidth = maxCols >= 14 ? 54 : maxCols >= 11 ? 58 : 64
-  const suggestedWidth = Math.min(1440, Math.max(960, 512 + maxCols * perColWidth))
+  const suggestedWidth = CANVAS_WIDTH
 
   const cardsHtml =
     results.length > 0

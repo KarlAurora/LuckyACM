@@ -12,7 +12,7 @@ import { LruCache } from '../utils/concurrency.js'
 import { formatErrorMessage } from '../utils/text.js'
 
 const MAX_RENDER_WIDTH = 2000
-const MAX_RENDER_HEIGHT = 6000
+const MAX_RENDER_HEIGHT = 12_000
 const MIN_RENDER_WIDTH = 320
 const MIN_RENDER_HEIGHT = 120
 const DEFAULT_RENDER_TIMEOUT_MS = 18_000
@@ -416,7 +416,13 @@ export class ScoreboardImageRenderer {
   }
 
   getStatus(): ScoreboardRendererStatus {
-    const hasPuppeteer = Boolean(this.puppeteer && (this.puppeteer.page || this.puppeteer.render))
+    const hasPuppeteer = Boolean(
+      this.puppeteer &&
+        (this.puppeteer.renderHtml ||
+          this.puppeteer.withPage ||
+          this.puppeteer.page ||
+          this.puppeteer.render),
+    )
     const browserPath = findSystemBrowserExecutable(this.getBrowserPath())
     if (hasPuppeteer) {
       return {
@@ -544,42 +550,88 @@ export class ScoreboardImageRenderer {
     if (!svc) throw new Error('Puppeteer service unavailable')
     const t0 = Date.now()
 
+    // 1. Prefer LLBot `@luckylillia-dev/plugin-puppeteer` native `renderHtml()` API with no byte-budget downscaling
+    if (typeof svc.renderHtml === 'function') {
+      const shot = await svc.renderHtml(html, {
+        selector: '#board-root',
+        width,
+        scale,
+        maxHeight: MAX_RENDER_HEIGHT,
+        maxBytes: 0,
+        timeout: timeoutMs,
+        pruneBrokenImages: false,
+      })
+      if (!shot || !shot.buffer) {
+        throw new Error('ctx.puppeteer.renderHtml 未返回截图数据')
+      }
+      const png = Buffer.isBuffer(shot.buffer) ? shot.buffer : Buffer.from(shot.buffer)
+      if (!isValidPng(png)) {
+        throw new Error('ctx.puppeteer.renderHtml 返回的截图不是有效 PNG 数据')
+      }
+      return {
+        png,
+        html,
+        width: shot.width || width,
+        height: shot.height || 800,
+        backend: 'ctx.puppeteer.renderHtml',
+        durationMs: Date.now() - t0,
+      }
+    }
+
+    const renderOnPage = async (page: NonNullable<Awaited<ReturnType<NonNullable<LLBotPuppeteerService['page']>>>>) => {
+      await page.setViewport?.({ width, height: 900, deviceScaleFactor: scale })
+      await page.setContent(html, { waitUntil: 'load', timeout: timeoutMs })
+      let dims = { width, height: 900 }
+      if (typeof page.evaluate === 'function') {
+        const raw = await page
+          .evaluate<string>(() => {
+            const el = (globalThis as any).document?.getElementById?.('board-root') || (globalThis as any).document?.body
+            const rect = el?.getBoundingClientRect?.()
+            if (!rect) return ''
+            return JSON.stringify({
+              width: Math.ceil(Math.max(rect.width, el.scrollWidth || 0)),
+              height: Math.ceil(Math.max(rect.height, el.scrollHeight || 0)),
+            })
+          })
+          .catch(() => '')
+        if (typeof raw === 'string' && raw.startsWith('{')) {
+          const parsed = JSON.parse(raw) as { width?: number; height?: number }
+          dims = clampDimensions(Number(parsed.width), Number(parsed.height), width)
+        }
+      }
+      await page.setViewport?.({
+        width: dims.width,
+        height: dims.height,
+        deviceScaleFactor: scale,
+      })
+      const shot = await page.screenshot({ type: 'png' })
+      const png =
+        typeof shot === 'string'
+          ? Buffer.from(shot, 'base64')
+          : Buffer.isBuffer(shot)
+            ? shot
+            : Buffer.from(shot)
+      if (!isValidPng(png)) {
+        throw new Error('ctx.puppeteer 返回的截图不是有效 PNG 数据')
+      }
+      return {
+        png,
+        html,
+        width: dims.width,
+        height: dims.height,
+        backend: 'ctx.puppeteer',
+        durationMs: Date.now() - t0,
+      }
+    }
+
+    if (typeof svc.withPage === 'function') {
+      return svc.withPage(renderOnPage, { width, height: 900, scale })
+    }
+
     if (typeof svc.page === 'function') {
-      const page = await svc.page()
+      const page = await svc.page({ width, height: 900, scale })
       try {
-        await page.setViewport?.({ width, height: 800, deviceScaleFactor: scale })
-        await page.setContent(html, { waitUntil: 'load', timeout: timeoutMs })
-        let dims = { width, height: 800 }
-        if (typeof page.evaluate === 'function') {
-          const raw = await page.evaluate<string>(MEASURE_ROOT_EXPR).catch(() => '')
-          if (typeof raw === 'string' && raw.startsWith('{')) {
-            const parsed = JSON.parse(raw) as { width?: number; height?: number }
-            dims = clampDimensions(Number(parsed.width), Number(parsed.height), width)
-          }
-        }
-        await page.setViewport?.({
-          width: dims.width,
-          height: dims.height,
-          deviceScaleFactor: scale,
-        })
-        const shot = await page.screenshot({ type: 'png' })
-        const png =
-          typeof shot === 'string'
-            ? Buffer.from(shot, 'base64')
-            : Buffer.isBuffer(shot)
-              ? shot
-              : Buffer.from(shot)
-        if (!isValidPng(png)) {
-          throw new Error('ctx.puppeteer 返回的截图不是有效 PNG 数据')
-        }
-        return {
-          png,
-          html,
-          width: dims.width,
-          height: dims.height,
-          backend: 'ctx.puppeteer',
-          durationMs: Date.now() - t0,
-        }
+        return await renderOnPage(page)
       } finally {
         await page.close().catch(() => {})
       }
@@ -605,7 +657,7 @@ export class ScoreboardImageRenderer {
       }
     }
 
-    throw new Error('ctx.puppeteer 不支持 page() 或 render() 接口')
+    throw new Error('ctx.puppeteer 不支持 renderHtml() / page() / render() 接口')
   }
 
   private async renderWithCdp(
@@ -829,7 +881,13 @@ export class ScoreboardImageRenderer {
       let lastErr: unknown = null
 
       // 1. Prefer LLBot ctx.puppeteer when attached
-      if (this.puppeteer && (this.puppeteer.page || this.puppeteer.render)) {
+      if (
+        this.puppeteer &&
+        (this.puppeteer.renderHtml ||
+          this.puppeteer.withPage ||
+          this.puppeteer.page ||
+          this.puppeteer.render)
+      ) {
         try {
           result = await this.renderWithPuppeteer(html, width, scale, timeoutMs)
         } catch (err) {

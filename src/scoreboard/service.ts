@@ -478,7 +478,7 @@ export class ScoreboardService {
     const { html, suggestedWidth } = renderScoreboardHtml(results, { theme, timeZone })
 
     const totalRows = results.reduce((sum, r) => sum + Math.max(1, r.matchedTeams.length), 0)
-    const estimatedHeight = Math.min(5800, Math.max(420, 260 * results.length + totalRows * 66))
+    const estimatedHeight = Math.min(11_500, Math.max(480, 320 * results.length + totalRows * 190))
 
     const cacheKey = [
       theme,

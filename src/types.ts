@@ -177,8 +177,31 @@ export interface LLBotPuppeteerPage {
   close(): Promise<void>
 }
 
+export interface LLBotPuppeteerShot {
+  buffer: Buffer
+  width: number
+  height: number
+}
+
 export interface LLBotPuppeteerService {
-  page?(): Promise<LLBotPuppeteerPage>
+  page?(options?: { width?: number; height?: number; scale?: number }): Promise<LLBotPuppeteerPage>
+  withPage?<T>(
+    fn: (page: LLBotPuppeteerPage) => Promise<T>,
+    options?: { width?: number; height?: number; scale?: number },
+  ): Promise<T>
+  renderHtml?(
+    html: string,
+    options?: {
+      selector?: string
+      width?: number
+      scale?: number
+      maxHeight?: number
+      maxBytes?: number
+      timeout?: number
+      background?: string
+      pruneBrokenImages?: boolean
+    },
+  ): Promise<LLBotPuppeteerShot | null>
   render?(content: string, callback?: (page: LLBotPuppeteerPage, next: (handle?: unknown) => Promise<string>) => Promise<string>): Promise<string>
 }
 

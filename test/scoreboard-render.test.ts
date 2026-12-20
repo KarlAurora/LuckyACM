@@ -413,6 +413,27 @@ describe('ICPC & CCPC new-format engine, HTML template, and PNG renderer', () =>
     expect(json.data.html).toContain('CCPC 新赛制 · 动态揭榜')
     expect(json.data.results[0].view.ccpcNewActive).toBe(true)
 
+    // Verify ctx.puppeteer.renderHtml (LLBot @luckylillia-dev/plugin-puppeteer native API) is used with maxBytes: 0
+    const renderHtmlCalls: Array<Record<string, unknown>> = []
+    const nativeRenderer = new ScoreboardImageRenderer(() => '')
+    nativeRenderer.attachPuppeteer({
+      async renderHtml(_html, opts) {
+        renderHtmlCalls.push(opts ?? {})
+        return { buffer: VALID_TINY_PNG, width: opts?.width ?? 840, height: 960 }
+      },
+    })
+    const nativeRes = await nativeRenderer.renderHtmlToPng('<html><body><main id="board-root"></main></body></html>', {
+      width: 840,
+      scale: 2.5,
+    })
+    expect(nativeRes.backend).toBe('ctx.puppeteer.renderHtml')
+    expect(renderHtmlCalls[0]).toMatchObject({
+      selector: '#board-root',
+      width: 840,
+      scale: 2.5,
+      maxBytes: 0,
+    })
+
     await service.dispose()
     harness.disposeAll()
   })
@@ -503,11 +524,13 @@ describe('ICPC & CCPC new-format engine, HTML template, and PNG renderer', () =>
       const { html, suggestedWidth } = renderScoreboardHtml([
         { snapshot: snap, matchedTeams: snap.standings, totalMatched: snap.standings.length, keyword: '', view },
       ])
-      const rendered = await renderer.renderHtmlToPng(html, { width: suggestedWidth, scale: 2 })
+      const rendered = await renderer.renderHtmlToPng(html, { width: suggestedWidth, scale: 2.5 })
       expect(rendered.png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
       expect(rendered.png.length).toBeGreaterThan(5000)
-      expect(rendered.width).toBeGreaterThanOrEqual(960)
+      expect(rendered.width).toBeGreaterThanOrEqual(800)
       expect(rendered.height).toBeGreaterThan(200)
+      // Verify high-DPI physical pixel dimensions (~840 * 2.5 = 2100px wide)
+      expect(rendered.png.readUInt32BE(16)).toBeGreaterThanOrEqual(2000)
     } finally {
       await renderer.dispose()
     }
