@@ -90,6 +90,14 @@ export interface HttpSettings {
   userAgent: string
 }
 
+export interface UserProfileConfig {
+  cacheTtlSec: number
+  defaultRecentCount: number
+  renderMode: ScoreboardRenderMode
+  imageTheme: ScoreboardTheme
+  fetchAtCoderRecentSubmissions: boolean
+}
+
 export interface SeedGroupConfig {
   groupId: string
   botSid: string
@@ -106,6 +114,7 @@ export interface PluginConfig {
   contests: ContestConfig
   scoreboard: ScoreboardConfig
   dailyProblem: DailyProblemConfig
+  userProfile: UserProfileConfig
   judge: JudgeConfig
   ai: AiConfig
   http: HttpSettings
@@ -291,6 +300,34 @@ export const Config: Schema<PluginConfig> = Schema.object({
       .description('每个群保留的每日一题去重历史条数'),
   }).description('每日一题默认设置'),
 
+  userProfile: Schema.object({
+    cacheTtlSec: Schema.number()
+      .min(30)
+      .max(3600)
+      .default(120)
+      .description('CF / AtCoder 用户信息查询缓存秒数'),
+    defaultRecentCount: Schema.number()
+      .min(1)
+      .max(15)
+      .default(6)
+      .description('查询用户时默认展示的最近 Rating 变化场次数'),
+    renderMode: Schema.union([
+      Schema.const('image').description('渲染为高清卡片图片发送（含头像、Rating 曲线与最近变化，无浏览器自动回退头像+文本）'),
+      Schema.const('text').description('仅发送用户头像与纯文本摘要'),
+    ])
+      .default('image')
+      .description('CF / AtCoder 用户信息发送形式'),
+    imageTheme: Schema.union([
+      Schema.const('light').description('清爽亮色（推荐，高对比清晰易读）'),
+      Schema.const('dark').description('深色电竞风'),
+    ])
+      .default('light')
+      .description('用户信息卡片视觉主题'),
+    fetchAtCoderRecentSubmissions: Schema.boolean()
+      .default(true)
+      .description('查询 AtCoder 用户时附带检查近 30 天公开提交记录（Kenkoooo）以补充活跃状态'),
+  }).description('CF / AtCoder 用户信息查询设置'),
+
   judge: Schema.object({
     maxStatementChars: Schema.number()
       .min(1000)
@@ -433,6 +470,7 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
   const contestsRaw: Partial<ContestConfig> = raw.contests ?? {}
   const scoreboardRaw: Partial<ScoreboardConfig> = raw.scoreboard ?? {}
   const dailyRaw: Partial<DailyProblemConfig> = raw.dailyProblem ?? {}
+  const userProfileRaw: Partial<UserProfileConfig> = raw.userProfile ?? {}
   const judgeRaw: Partial<JudgeConfig> = raw.judge ?? {}
   const aiRaw: Partial<AiConfig> = raw.ai ?? {}
   const httpRaw: Partial<HttpSettings> = raw.http ?? {}
@@ -514,6 +552,13 @@ export function normalizeConfig(raw: Partial<PluginConfig> = {}): PluginConfig {
       hideTags: dailyRaw.hideTags ?? false,
       useAiProblemSummary: dailyRaw.useAiProblemSummary ?? true,
       historyLimit: clampInt(dailyRaw.historyLimit, 120, 10, 500),
+    },
+    userProfile: {
+      cacheTtlSec: clampInt(userProfileRaw.cacheTtlSec, 120, 30, 3600),
+      defaultRecentCount: clampInt(userProfileRaw.defaultRecentCount, 6, 1, 15),
+      renderMode: userProfileRaw.renderMode === 'text' ? 'text' : 'image',
+      imageTheme: userProfileRaw.imageTheme === 'dark' ? 'dark' : 'light',
+      fetchAtCoderRecentSubmissions: userProfileRaw.fetchAtCoderRecentSubmissions ?? true,
     },
     judge: {
       maxStatementChars: clampInt(judgeRaw.maxStatementChars, 6000, 1000, 20000),

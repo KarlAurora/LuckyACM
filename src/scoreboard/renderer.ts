@@ -28,6 +28,8 @@ export interface RenderHtmlToPngOptions {
   timeoutMs?: number
   cacheKey?: string
   cacheTtlMs?: number
+  /** DOM element id to measure and capture (defaults to `board-root`). */
+  rootId?: string
 }
 
 export interface ScoreboardRendererStatus {
@@ -359,18 +361,25 @@ async function launchCdpBrowser(
   }
 }
 
-const MEASURE_ROOT_EXPR = `(async () => {
+function sanitizeRootId(raw?: string): string {
+  const trimmed = typeof raw === 'string' ? raw.trim().replace(/^#/, '') : ''
+  return /^[a-zA-Z][a-zA-Z0-9_-]{0,48}$/.test(trimmed) ? trimmed : 'board-root'
+}
+
+function buildMeasureRootExpr(rootId: string): string {
+  return `(async () => {
   if (document.fonts && document.fonts.ready) {
     try { await document.fonts.ready; } catch {}
   }
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const el = document.getElementById('board-root') || document.body;
+  const el = document.getElementById(${JSON.stringify(rootId)}) || document.body;
   const rect = el.getBoundingClientRect();
   return JSON.stringify({
     width: Math.ceil(Math.max(rect.width, el.scrollWidth)),
     height: Math.ceil(Math.max(rect.height, el.scrollHeight))
   });
 })()`
+}
 
 function clampDimensions(rawW: number, rawH: number, fallbackW: number): { width: number; height: number } {
   const width = Math.min(
@@ -545,6 +554,7 @@ export class ScoreboardImageRenderer {
     width: number,
     scale: number,
     timeoutMs: number,
+    rootId: string,
   ): Promise<ScoreboardRenderResult> {
     const svc = this.puppeteer
     if (!svc) throw new Error('Puppeteer service unavailable')
@@ -553,7 +563,7 @@ export class ScoreboardImageRenderer {
     // 1. Prefer LLBot `@luckylillia-dev/plugin-puppeteer` native `renderHtml()` API with no byte-budget downscaling
     if (typeof svc.renderHtml === 'function') {
       const shot = await svc.renderHtml(html, {
-        selector: '#board-root',
+        selector: `#${rootId}`,
         width,
         scale,
         maxHeight: MAX_RENDER_HEIGHT,
@@ -584,15 +594,15 @@ export class ScoreboardImageRenderer {
       let dims = { width, height: 900 }
       if (typeof page.evaluate === 'function') {
         const raw = await page
-          .evaluate<string>(() => {
-            const el = (globalThis as any).document?.getElementById?.('board-root') || (globalThis as any).document?.body
+          .evaluate<string>((targetId: string) => {
+            const el = (globalThis as any).document?.getElementById?.(targetId) || (globalThis as any).document?.body
             const rect = el?.getBoundingClientRect?.()
             if (!rect) return ''
             return JSON.stringify({
               width: Math.ceil(Math.max(rect.width, el.scrollWidth || 0)),
               height: Math.ceil(Math.max(rect.height, el.scrollHeight || 0)),
             })
-          })
+          }, rootId)
           .catch(() => '')
         if (typeof raw === 'string' && raw.startsWith('{')) {
           const parsed = JSON.parse(raw) as { width?: number; height?: number }
@@ -666,6 +676,7 @@ export class ScoreboardImageRenderer {
     width: number,
     scale: number,
     timeoutMs: number,
+    rootId: string,
   ): Promise<ScoreboardRenderResult> {
     const t0 = Date.now()
     const session = await this.getOrLaunchCdpSession(exePath)
@@ -701,7 +712,7 @@ export class ScoreboardImageRenderer {
       const evalRes = await session.send(
         'Runtime.evaluate',
         {
-          expression: MEASURE_ROOT_EXPR,
+          expression: buildMeasureRootExpr(rootId),
           awaitPromise: true,
           returnByValue: true,
         },
@@ -867,6 +878,7 @@ export class ScoreboardImageRenderer {
     const scale = Math.min(3, Math.max(1, Number(options.scale ?? 2) || 2))
     const width = Math.min(MAX_RENDER_WIDTH, Math.max(MIN_RENDER_WIDTH, Math.round(options.width)))
     const timeoutMs = options.timeoutMs ?? DEFAULT_RENDER_TIMEOUT_MS
+    const rootId = sanitizeRootId(options.rootId)
     const release = await this.acquireSlot()
 
     try {
@@ -889,10 +901,10 @@ export class ScoreboardImageRenderer {
           this.puppeteer.render)
       ) {
         try {
-          result = await this.renderWithPuppeteer(html, width, scale, timeoutMs)
+          result = await this.renderWithPuppeteer(html, width, scale, timeoutMs, rootId)
         } catch (err) {
           lastErr = err
-          this.logger?.warn(`ctx.puppeteer 渲染榜单失败，尝试本机浏览器回退：${formatErrorMessage(err)}`)
+          this.logger?.warn(`ctx.puppeteer 渲染图片失败，尝试本机浏览器回退：${formatErrorMessage(err)}`)
         }
       }
 
@@ -902,16 +914,16 @@ export class ScoreboardImageRenderer {
         if (!exePath) {
           throw new Error(
             lastErr
-              ? `榜单图片渲染失败（${formatErrorMessage(lastErr)}），且本机未检测到 Chrome/Edge/Chromium`
+              ? `图片渲染失败（${formatErrorMessage(lastErr)}），且本机未检测到 Chrome/Edge/Chromium`
               : '未检测到可用的 ctx.puppeteer 服务或本机 Chrome / Microsoft Edge / Chromium 浏览器',
           )
         }
 
         try {
-          result = await this.renderWithCdp(exePath, html, width, scale, timeoutMs)
+          result = await this.renderWithCdp(exePath, html, width, scale, timeoutMs, rootId)
         } catch (cdpErr) {
           this.logger?.warn(
-            `CDP 渲染榜单失败，重置连接并尝试 CLI 截图回退：${formatErrorMessage(cdpErr)}`,
+            `CDP 渲染图片失败，重置连接并尝试 CLI 截图回退：${formatErrorMessage(cdpErr)}`,
           )
           await this.closeCdpSession()
           result = await this.renderWithCliFallback(

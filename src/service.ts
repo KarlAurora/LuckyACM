@@ -17,6 +17,7 @@ import { AcmScheduler } from './scheduler.js'
 import { ScoreboardService } from './scoreboard/service.js'
 import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import { AcmStateStore } from './state/store.js'
+import { UserProfileService } from './users/service.js'
 import type {
   ActiveJudgeSession,
   AiConfigParseResult,
@@ -37,6 +38,8 @@ import type {
   ScoreboardTheme,
   StateBackupInfo,
   StateImportResult,
+  UserProfileQueryOptions,
+  UserProfileQueryResult,
 } from './types.js'
 import { CommandRateLimiter, SingleflightMap } from './utils/concurrency.js'
 import { AcmHttpClient } from './utils/http.js'
@@ -63,6 +66,7 @@ export interface LuckyAcmServiceOptions {
   dataDir?: string
   pluginVersion?: string
   rng?: () => number
+  skipAvatarDnsCheck?: boolean
 }
 
 /**
@@ -80,6 +84,7 @@ export class LuckyAcmService extends Service {
   readonly store: AcmStateStore
   readonly contests: ContestTrackerService
   readonly scoreboard: ScoreboardService
+  readonly users: UserProfileService
   readonly problems: OjProblemService
   readonly ai: AcmAiClient
   readonly summarizer: ProblemSummarizer
@@ -131,6 +136,13 @@ export class LuckyAcmService extends Service {
     this.httpClient = new AcmHttpClient(ctx.http, () => this._config.http)
     this.contests = new ContestTrackerService(this.httpClient, () => this._config, this.logger)
     this.scoreboard = new ScoreboardService(this.httpClient, () => this._config, this.logger)
+    this.users = new UserProfileService(
+      this.httpClient,
+      () => this._config,
+      this.scoreboard.renderer,
+      this.logger,
+      { skipAvatarDnsCheck: options.skipAvatarDnsCheck },
+    )
     this.problems = new OjProblemService(
       this.httpClient,
       () => this._config,
@@ -741,6 +753,12 @@ export class LuckyAcmService extends Service {
     return { results, message, html, image, renderError }
   }
 
+  /** Queries a Codeforces or AtCoder user's avatar, rating, online/activity status, and recent rating changes. */
+  async queryUserProfile(options: UserProfileQueryOptions): Promise<UserProfileQueryResult> {
+    await this.waitUntilReady()
+    return this.users.queryUser(options)
+  }
+
   /** Selects an OJ problem (or today's daily / latest random pick) as the active AI-judging session. */
   async selectProblemForGroup(
     groupId: string,
@@ -960,6 +978,7 @@ export class LuckyAcmService extends Service {
       scoreboardRenderer: this.scoreboard.getRendererStatus(),
       scoreboardRenderMode: this._config.scoreboard.renderMode,
       scoreboardFormatMode: this._config.scoreboard.defaultFormatMode,
+      userProfileRenderMode: this._config.userProfile.renderMode,
       bots,
       groupCount: groups.length,
       contestReminderActiveGroups: groups.filter((g) => g.contestReminder.enabled).length,

@@ -17,6 +17,21 @@ export { ContestTrackerService } from './contests/service.js'
 export { ScoreboardService } from './scoreboard/service.js'
 export { ScoreboardImageRenderer, findSystemBrowserExecutable } from './scoreboard/renderer.js'
 export { renderScoreboardHtml } from './scoreboard/template.js'
+export { UserProfileService } from './users/service.js'
+export {
+  detectRasterImageMime,
+  fetchAtCoderUserProfile,
+  fetchCodeforcesUserProfile,
+  fetchTrustedAvatarImage,
+  formatRelativeTimeZh,
+  parseAtCoderRatingHistory,
+  parseAtCoderUserPageHtml,
+  parseUserQueryTarget,
+  resolveAtCoderRankStyle,
+  resolveCodeforcesRankStyle,
+  validateUserHandle,
+} from './users/providers.js'
+export { renderUserProfileHtml, PROFILE_ROOT_ID } from './users/template.js'
 export {
   computeCcpcRevealThreshold,
   computeXcpcioBoardSnapshot,

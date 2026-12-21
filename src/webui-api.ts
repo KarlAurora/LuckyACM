@@ -1,6 +1,7 @@
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { LuckyAcmService } from './service.js'
 import type {
+  AtCoderContestType,
   BoardFormatMode,
   CcpcRevealScope,
   ContestPlatform,
@@ -10,6 +11,7 @@ import type {
   RandomPickMode,
   ScoreboardTheme,
   TagMatchMode,
+  UserProfilePlatform,
 } from './types.js'
 import { formatErrorMessage } from './utils/text.js'
 
@@ -277,6 +279,66 @@ export function createWebUIApiHandler(service: LuckyAcmService) {
       })
       return ok({
         results: res.results,
+        message: res.message,
+        html: res.html,
+        imageDataUrl: res.image ? `data:image/png;base64,${res.image.png.toString('base64')}` : null,
+        imageWidth: res.image?.width ?? null,
+        imageHeight: res.image?.height ?? null,
+        renderBackend: res.image?.backend ?? null,
+        renderDurationMs: res.image?.durationMs ?? null,
+        renderError: res.renderError ?? null,
+      })
+    },
+
+    'POST /users/query': async (request) => {
+      const body = await readJsonBody<{
+        platform?: string
+        handle?: string
+        contestType?: string
+        recentLimit?: number
+        forceRefresh?: boolean
+        theme?: ScoreboardTheme
+        includeImage?: boolean
+      }>(request)
+      if (!body.isOk) return body.response
+      const rawPlat = String(body.value.platform ?? '').trim().toLowerCase()
+      const platform: UserProfilePlatform | null =
+        rawPlat === 'cf' || rawPlat === 'codeforces'
+          ? 'codeforces'
+          : rawPlat === 'at' || rawPlat === 'atcoder'
+            ? 'atcoder'
+            : null
+      if (!platform) {
+        return fail('请指定查询平台 platform（codeforces 或 atcoder）', 400)
+      }
+      const handle = String(body.value.handle ?? '').trim()
+      if (!handle) {
+        return fail('请填写要查询的用户名 handle', 400)
+      }
+      const contestType: AtCoderContestType | undefined =
+        platform === 'atcoder'
+          ? body.value.contestType === 'heuristic'
+            ? 'heuristic'
+            : 'algo'
+          : undefined
+      const theme: ScoreboardTheme | undefined =
+        body.value.theme === 'dark' || body.value.theme === 'light' ? body.value.theme : undefined
+      const recentNum = Number(body.value.recentLimit)
+      const res = await service.queryUserProfile({
+        platform,
+        handle,
+        contestType,
+        recentLimit: Number.isFinite(recentNum) && recentNum > 0 ? recentNum : undefined,
+        forceRefresh: Boolean(body.value.forceRefresh),
+        theme,
+        renderImage: body.value.includeImage !== false,
+      })
+      const { buffer: _avatarBuffer, ...serializableAvatar } = res.profile.avatar
+      return ok({
+        profile: {
+          ...res.profile,
+          avatar: serializableAvatar,
+        },
         message: res.message,
         html: res.html,
         imageDataUrl: res.image ? `data:image/png;base64,${res.image.png.toString('base64')}` : null,

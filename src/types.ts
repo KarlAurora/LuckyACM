@@ -168,6 +168,101 @@ export interface ScoreboardRenderResult {
   durationMs: number
 }
 
+/** Supported OJ platforms for user profile & rating lookup. */
+export type UserProfilePlatform = 'codeforces' | 'atcoder'
+
+/** AtCoder rating category (Algorithm vs Heuristic). */
+export type AtCoderContestType = 'algo' | 'heuristic'
+
+export type UserOnlineStatusKind = 'online' | 'offline' | 'active_recent' | 'unavailable'
+
+export interface UserOnlineStatus {
+  kind: UserOnlineStatusKind
+  /** Human-readable Chinese status summary (e.g. "当前在线", "离线 · 2 小时前在线", "官方不公开在线态 · 最近提交于 15 分钟前"). */
+  label: string
+  /** True when derived from an official real-time online/last-login field (Codeforces); false for AtCoder. */
+  isOfficialPresence: boolean
+  /** Unix epoch seconds of last official online/login time (Codeforces `lastOnlineTimeSeconds`). */
+  lastOnlineAtSec?: number
+  /** Unix epoch seconds of latest observable activity (submission or contest participation). */
+  lastActivityAtSec?: number
+  lastActivitySource?: 'online' | 'submission' | 'contest'
+  lastActivityDetail?: string
+}
+
+export interface UserRatingChange {
+  contestId: string
+  contestName: string
+  contestUrl?: string
+  rank: number
+  oldRating: number
+  newRating: number
+  delta: number
+  performance?: number
+  timestampSec: number
+  isRated: boolean
+}
+
+export interface UserAvatarData {
+  url: string
+  isDefault: boolean
+  mimeType?: string
+  dataUri?: string
+  buffer?: Buffer
+}
+
+export interface UserProfileData {
+  platform: UserProfilePlatform
+  contestType?: AtCoderContestType
+  handle: string
+  profileUrl: string
+  avatar: UserAvatarData
+  rating: number | null
+  maxRating: number | null
+  rankTitle: string
+  maxRankTitle?: string
+  rankColor: string
+  maxRankColor?: string
+  isLegendary?: boolean
+  globalRank?: string
+  ratedMatches: number
+  country?: string
+  city?: string
+  organization?: string
+  fullName?: string
+  contribution?: number
+  friendOfCount?: number
+  registeredAtSec?: number
+  lastCompetedDate?: string
+  onlineStatus: UserOnlineStatus
+  /** Chronological ascending rated contest history (used for SVG rating graph). */
+  ratingHistory: UserRatingChange[]
+  /** Most recent rated contests (newest first, capped by `recentLimit`). */
+  recentChanges: UserRatingChange[]
+  latestDelta: number | null
+  fetchedAtMs: number
+}
+
+export interface UserProfileQueryOptions {
+  platform: UserProfilePlatform
+  handle: string
+  contestType?: AtCoderContestType
+  recentLimit?: number
+  forceRefresh?: boolean
+  includeAvatarBytes?: boolean
+  renderImage?: boolean
+  theme?: ScoreboardTheme
+  nowMs?: number
+}
+
+export interface UserProfileQueryResult {
+  profile: UserProfileData
+  message: string
+  html: string
+  image?: ScoreboardRenderResult
+  renderError?: string
+}
+
 /** Optional Cordis/Koishi-compatible Puppeteer service shape when available on LLBot. */
 export interface LLBotPuppeteerPage {
   setViewport?(viewport: { width: number; height: number; deviceScaleFactor?: number }): Promise<void>

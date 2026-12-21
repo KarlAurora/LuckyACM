@@ -6,12 +6,15 @@ import { parseProblemReference } from './problems/fetcher.js'
 import { parseXcpcioTargetInput } from './scoreboard/xcpcio.js'
 import type { LuckyAcmService } from './service.js'
 import type {
+  AtCoderContestType,
   BoardFormatMode,
   ContestPlatform,
   DailyProblemSource,
   PluginLogger,
   RandomPickMode,
+  UserProfilePlatform,
 } from './types.js'
+import { parseUserQueryTarget } from './users/providers.js'
 import { asPlainMessage, formatErrorMessage, stripSatoriMarkup } from './utils/text.js'
 import { normalizePushTime } from './utils/time.js'
 
@@ -431,6 +434,10 @@ function buildHelpMessage(cmd: string): string {
     `• 选题 <题号或链接 | 每日一题 | 随机题 | clear>（支持 CF1900C / P1001 / abc300_d / OJ 链接）`,
     `• 交做法 <你的解题思路>（也可直接「交做法 CF1900C 你的思路」）`,
     `• 给提示 [1|2|3] — 获取当前题目的分步不剧透提示`,
+    `5️⃣ Codeforces / AtCoder 用户信息查询（头像、Rating、登录状态与最近变化）`,
+    `• cf <用户名> [-n 场次数] [-T 文字+头像] [-f 刷新] — 查询 Codeforces 用户`,
+    `• at <用户名> [-H Heuristic] [-n 场次数] [-T 文字+头像] [-f 刷新] — 查询 AtCoder 用户`,
+    `• 查用户 <cf|at> <用户名> 或主页链接（别名：查分 / rating / ${cmd}.user）`,
     `• ${cmd}.status — 查看本群配置与 AI 接入状态`,
   ].join('\n')
 }
@@ -1227,6 +1234,156 @@ export function registerAcmCommands(
         } catch (err) {
           return asPlainMessage(`❌ 获取提示失败：${formatErrorMessage(err)}`)
         }
+      }),
+  )
+
+  // 5. Codeforces / AtCoder user profile query (avatar, rating, login/activity status, recent rating changes)
+  const executeUserProfileQuery = async (
+    session: Session,
+    platform: UserProfilePlatform,
+    handle: string,
+    opts: {
+      contestType?: AtCoderContestType
+      recentLimit?: number
+      forceRefresh?: boolean
+      forceText?: boolean
+    },
+  ): Promise<h.Fragment> => {
+    const forceRefresh = Boolean(opts.forceRefresh)
+    if (forceRefresh) {
+      const limited = checkFreshRefreshCooldown(
+        service,
+        ctx,
+        session,
+        `user:${platform}:${handle.toLowerCase()}`,
+      )
+      if (limited) return asPlainMessage(limited)
+    }
+
+    try {
+      const result = await service.queryUserProfile({
+        platform,
+        handle,
+        contestType: opts.contestType,
+        recentLimit: opts.recentLimit,
+        forceRefresh,
+        renderImage: opts.forceText ? false : undefined,
+      })
+
+      if (result.image && !opts.forceText) {
+        return h.image(result.image.png, 'image/png')
+      }
+
+      if (result.profile.avatar.buffer && result.profile.avatar.mimeType) {
+        return [
+          h.image(result.profile.avatar.buffer, result.profile.avatar.mimeType),
+          h.text(`\n${result.message}`),
+        ]
+      }
+      return asPlainMessage(result.message)
+    } catch (err) {
+      return asPlainMessage(`❌ 查询用户失败：${formatErrorMessage(err)}`)
+    }
+  }
+
+  addCmd(
+    ctx
+      .command(`${prefix}.cf [handle:text]`, '查询 Codeforces 用户头像、Rating、登录状态与最近 Rating 变化')
+      .alias('cf', '查cf', 'cf查询')
+      .option('recent', '-n <count:number> 展示最近 N 场 Rating 变化（1~15）')
+      .option('text', '-T 仅发送头像与纯文本（跳过卡片图片渲染）')
+      .option('fresh', '-f 强制刷新缓存')
+      .action(async ({ session, options }, rawHandle) => {
+        const cleaned = typeof rawHandle === 'string' ? stripSatoriMarkup(rawHandle) : ''
+        const parsed = parseUserQueryTarget(cleaned, 'codeforces')
+        if (!parsed || !parsed.handle) {
+          return asPlainMessage(
+            '用法：cf <Codeforces 用户名或主页链接> [-n 场次数] [-T 纯文本] [-f 刷新]\n示例：cf tourist / cf jiangly -n 8',
+          )
+        }
+        const recentNum = Number(options.recent)
+        return executeUserProfileQuery(session, 'codeforces', parsed.handle, {
+          recentLimit: Number.isFinite(recentNum) && recentNum > 0 ? recentNum : undefined,
+          forceRefresh: Boolean(options.fresh),
+          forceText: Boolean(options.text),
+        })
+      }),
+  )
+
+  addCmd(
+    ctx
+      .command(`${prefix}.at [handle:text]`, '查询 AtCoder 用户头像、Rating、活跃状态与最近 Rating 变化')
+      .alias('at', 'atcoder', '查at', 'at查询')
+      .option('heuristic', '-H 查看 Heuristic 赛制 Rating 与变化（默认 Algorithm）')
+      .option('recent', '-n <count:number> 展示最近 N 场 Rating 变化（1~15）')
+      .option('text', '-T 仅发送头像与纯文本（跳过卡片图片渲染）')
+      .option('fresh', '-f 强制刷新缓存')
+      .action(async ({ session, options }, rawHandle) => {
+        const cleaned = typeof rawHandle === 'string' ? stripSatoriMarkup(rawHandle) : ''
+        const tokens = cleaned.split(/\s+/).filter(Boolean)
+        let contestType: AtCoderContestType | undefined = options.heuristic ? 'heuristic' : undefined
+        let handleInput = cleaned
+        if (tokens.length >= 2 && /^(?:heuristic|ahc|h)$/i.test(tokens[1])) {
+          contestType = 'heuristic'
+          handleInput = tokens[0]
+        }
+        const parsed = parseUserQueryTarget(handleInput, 'atcoder')
+        if (!parsed || !parsed.handle) {
+          return asPlainMessage(
+            '用法：at <AtCoder 用户名或主页链接> [-H Heuristic] [-n 场次数] [-T 纯文本] [-f 刷新]\n示例：at tourist / at chokudai -H',
+          )
+        }
+        const recentNum = Number(options.recent)
+        return executeUserProfileQuery(session, 'atcoder', parsed.handle, {
+          contestType: contestType ?? parsed.contestType ?? 'algo',
+          recentLimit: Number.isFinite(recentNum) && recentNum > 0 ? recentNum : undefined,
+          forceRefresh: Boolean(options.fresh),
+          forceText: Boolean(options.text),
+        })
+      }),
+  )
+
+  addCmd(
+    ctx
+      .command(`${prefix}.user [target:text]`, '查询 Codeforces / AtCoder 用户头像、Rating、登录状态与最近变化')
+      .alias('查用户', '查分', 'rating')
+      .option('platform', '-p <platform:string> 指定平台（cf 或 at）')
+      .option('heuristic', '-H 查看 AtCoder Heuristic 赛制 Rating')
+      .option('recent', '-n <count:number> 展示最近 N 场 Rating 变化（1~15）')
+      .option('text', '-T 仅发送头像与纯文本（跳过卡片图片渲染）')
+      .option('fresh', '-f 强制刷新缓存')
+      .action(async ({ session, options }, rawTarget) => {
+        const cleaned = typeof rawTarget === 'string' ? stripSatoriMarkup(rawTarget) : ''
+        const explicitRaw = typeof options.platform === 'string' ? options.platform.trim().toLowerCase() : ''
+        const explicitPlatform: UserProfilePlatform | undefined =
+          explicitRaw === 'cf' || explicitRaw === 'codeforces'
+            ? 'codeforces'
+            : explicitRaw === 'at' || explicitRaw === 'atcoder'
+              ? 'atcoder'
+              : undefined
+
+        const parsed = parseUserQueryTarget(cleaned, explicitPlatform)
+        if (!parsed || !parsed.handle) {
+          return asPlainMessage(
+            [
+              '用法：查用户 <cf|at> <用户名>（或直接粘贴 CF / AtCoder 个人主页链接）',
+              '快捷指令：cf <用户名> / at <用户名> [-H] [-n 场次数] [-T] [-f]',
+              '示例：查用户 cf tourist / 查用户 at jiangly / cf tourist',
+            ].join('\n'),
+          )
+        }
+        const recentNum = Number(options.recent)
+        return executeUserProfileQuery(session, parsed.platform, parsed.handle, {
+          contestType:
+            parsed.platform === 'atcoder'
+              ? options.heuristic
+                ? 'heuristic'
+                : parsed.contestType ?? 'algo'
+              : undefined,
+          recentLimit: Number.isFinite(recentNum) && recentNum > 0 ? recentNum : undefined,
+          forceRefresh: Boolean(options.fresh),
+          forceText: Boolean(options.text),
+        })
       }),
   )
 

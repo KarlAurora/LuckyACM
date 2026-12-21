@@ -16,6 +16,7 @@ const TABS = [
   { id: 'groups', label: '分群配置与 AI 对话调参' },
   { id: 'contests', label: '在线比赛日程' },
   { id: 'scoreboard', label: 'ICPC/CCPC 实时外榜' },
+  { id: 'users', label: 'CF / AT 用户查询' },
   { id: 'daily', label: '每日一题与随机推题' },
   { id: 'judge', label: 'AI 做法判定与日志' },
   { id: 'backup', label: '状态备份与持久化' },
@@ -66,6 +67,11 @@ const SETTINGS_SECTIONS = [
     title: '每日一题默认设置',
     description: '默认推送时间、出题方式（OJ 搜题 / AI 出题）、标签筛选与隐藏、难度与去重历史',
     fields: ['dailyProblem'],
+  },
+  {
+    title: 'CF / AtCoder 用户信息查询设置',
+    description: '用户查询缓存 TTL、最近 Rating 变化场次数、图片/文本发送形式与视觉主题',
+    fields: ['userProfile'],
   },
   {
     title: 'AI 做法判定与模型接入',
@@ -1760,6 +1766,320 @@ function StateBackupTab({ status, onRestored }) {
   )
 }
 
+function UserProfileTab() {
+  const ctx = usePluginContext()
+  const [platform, setPlatform] = useState('codeforces')
+  const [contestType, setContestType] = useState('algo')
+  const [handle, setHandle] = useState('')
+  const [recentLimit, setRecentLimit] = useState(6)
+  const [theme, setTheme] = useState('light')
+  const [previewMode, setPreviewMode] = useState('image')
+  const [profile, setProfile] = useState(null)
+  const [output, setOutput] = useState('')
+  const [htmlPreview, setHtmlPreview] = useState('')
+  const [imageDataUrl, setImageDataUrl] = useState('')
+  const [renderMeta, setRenderMeta] = useState(null)
+  const [loading, setLoading] = useState(false)
+
+  const queryUser = async (forceRefresh = false, override) => {
+    const targetPlatform = override?.platform ?? platform
+    const targetHandle = (override?.handle ?? handle).trim()
+    const targetContestType = override?.contestType ?? contestType
+    if (!targetHandle) {
+      ctx.toast('请填写 Codeforces 或 AtCoder 用户名', 'warning')
+      return
+    }
+    setLoading(true)
+    try {
+      const res = await ctx.api(`${API_BASE}/users/query`, {
+        method: 'POST',
+        body: {
+          platform: targetPlatform,
+          handle: targetHandle,
+          contestType: targetPlatform === 'atcoder' ? targetContestType : undefined,
+          recentLimit: Number(recentLimit) || 6,
+          theme,
+          includeImage: true,
+          forceRefresh,
+        },
+      })
+      setProfile(res.profile || null)
+      setOutput(res.message || '')
+      setHtmlPreview(res.html || '')
+      setImageDataUrl(res.imageDataUrl || '')
+      setRenderMeta({
+        backend: res.renderBackend || null,
+        width: res.imageWidth || null,
+        height: res.imageHeight || null,
+        durationMs: res.renderDurationMs ?? null,
+        error: res.renderError || null,
+      })
+      if (!res.imageDataUrl && res.html && previewMode === 'image') {
+        setPreviewMode('html')
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setProfile(null)
+      setOutput(`查询失败：${msg}`)
+      setHtmlPreview('')
+      setImageDataUrl('')
+      setRenderMeta(null)
+      ctx.toast(msg, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return h(
+    'div',
+    { style: { display: 'grid', gap: 14 } },
+    h(
+      'div',
+      { style: STYLES.card },
+      h('div', { style: { fontWeight: 600, fontSize: 14 } }, '👤 Codeforces / AtCoder 用户资料与 Rating 变化查询'),
+      h(
+        'div',
+        { style: STYLES.grid2 },
+        h(
+          FieldLabel,
+          { label: '查询平台' },
+          h(SelectInput, {
+            value: platform,
+            options: [
+              { value: 'codeforces', label: 'Codeforces (CF)' },
+              { value: 'atcoder', label: 'AtCoder (AT)' },
+            ],
+            onChange: (v) => setPlatform(v),
+          }),
+        ),
+        h(
+          FieldLabel,
+          { label: platform === 'codeforces' ? 'Codeforces 用户名 (Handle)' : 'AtCoder 用户名' },
+          h('input', {
+            style: STYLES.input,
+            placeholder: platform === 'codeforces' ? '如 tourist / jiangly / Benq' : '如 tourist / jiangly / chokudai',
+            value: handle,
+            onChange: (e) => setHandle(e.target.value),
+            onKeyDown: (e) => {
+              if (e.key === 'Enter') void queryUser(false)
+            },
+          }),
+        ),
+        platform === 'atcoder'
+          ? h(
+              FieldLabel,
+              { label: 'AtCoder 赛制分类' },
+              h(SelectInput, {
+                value: contestType,
+                options: [
+                  { value: 'algo', label: 'Algorithm (ABC / ARC / AGC)' },
+                  { value: 'heuristic', label: 'Heuristic (AHC)' },
+                ],
+                onChange: (v) => setContestType(v),
+              }),
+            )
+          : h(
+              FieldLabel,
+              { label: '展示最近 Rating 变化场次数（1~15）' },
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 15,
+                style: STYLES.input,
+                value: recentLimit,
+                onChange: (e) => setRecentLimit(Number(e.target.value) || 6),
+              }),
+            ),
+        h(
+          FieldLabel,
+          { label: '卡片视觉主题' },
+          h(SelectInput, {
+            value: theme,
+            options: BOARD_THEME_OPTIONS,
+            onChange: (v) => setTheme(v),
+          }),
+        ),
+      ),
+      h(
+        'div',
+        { style: STYLES.rowWrap },
+        platform === 'atcoder'
+          ? h(
+              'label',
+              { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } },
+              h('span', { className: 'text-theme-muted' }, '最近场次：'),
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 15,
+                style: { ...STYLES.input, width: 72 },
+                value: recentLimit,
+                onChange: (e) => setRecentLimit(Number(e.target.value) || 6),
+              }),
+            )
+          : null,
+        h(
+          'button',
+          { type: 'button', className: 'btn-primary', disabled: loading, onClick: () => void queryUser(false) },
+          loading ? '查询中…' : '查询用户信息',
+        ),
+        h(
+          'button',
+          { type: 'button', className: 'btn-glass', disabled: loading, onClick: () => void queryUser(true) },
+          '强制刷新',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn-glass',
+            disabled: loading,
+            onClick: () => {
+              setPlatform('codeforces')
+              setHandle('tourist')
+              void queryUser(false, { platform: 'codeforces', handle: 'tourist' })
+            },
+          },
+          '示例：CF tourist',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn-glass',
+            disabled: loading,
+            onClick: () => {
+              setPlatform('atcoder')
+              setContestType('algo')
+              setHandle('jiangly')
+              void queryUser(false, { platform: 'atcoder', handle: 'jiangly', contestType: 'algo' })
+            },
+          },
+          '示例：AT jiangly',
+        ),
+      ),
+      renderMeta
+        ? h(
+            'div',
+            { style: STYLES.rowWrap },
+            renderMeta.backend
+              ? h(
+                  Pill,
+                  { tone: 'green' },
+                  `卡片渲染成功 · ${renderMeta.backend} (${renderMeta.width}×${renderMeta.height}, ${renderMeta.durationMs}ms)`,
+                )
+              : renderMeta.error
+                ? h(Pill, { tone: 'amber' }, `卡片渲染回退文本：${renderMeta.error}`)
+                : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                className: previewMode === 'image' ? 'btn-primary' : 'btn-glass',
+                disabled: !imageDataUrl,
+                onClick: () => setPreviewMode('image'),
+              },
+              '图片卡片',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: previewMode === 'html' ? 'btn-primary' : 'btn-glass',
+                disabled: !htmlPreview,
+                onClick: () => setPreviewMode('html'),
+              },
+              'HTML 预览',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: previewMode === 'text' ? 'btn-primary' : 'btn-glass',
+                disabled: !output,
+                onClick: () => setPreviewMode('text'),
+              },
+              '头像与纯文本',
+            ),
+          )
+        : null,
+      previewMode === 'image' && imageDataUrl
+        ? h(
+            'div',
+            { style: { overflowX: 'auto', borderRadius: 12, border: '1px solid var(--border-color, rgba(148,163,184,0.22))', padding: 8 } },
+            h('img', {
+              src: imageDataUrl,
+              alt: profile ? `${profile.platform} ${profile.handle}` : '用户信息卡片',
+              style: { display: 'block', maxWidth: '100%', height: 'auto', borderRadius: 8 },
+            }),
+          )
+        : previewMode === 'html' && htmlPreview
+          ? h('iframe', {
+              title: 'LuckyACM 用户卡片 HTML 预览',
+              srcDoc: htmlPreview,
+              sandbox: '',
+              style: {
+                width: '100%',
+                minHeight: 540,
+                border: '1px solid var(--border-color, rgba(148,163,184,0.25))',
+                borderRadius: 12,
+                background: '#fff',
+              },
+            })
+          : output
+            ? h(
+                'div',
+                { style: { display: 'grid', gap: 10 } },
+                profile?.avatar?.dataUri || profile?.avatar?.url
+                  ? h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: 12 } },
+                      h('img', {
+                        src: profile.avatar.dataUri || profile.avatar.url,
+                        alt: profile.handle,
+                        style: {
+                          width: 72,
+                          height: 72,
+                          borderRadius: 14,
+                          objectFit: 'cover',
+                          border: `2px solid ${profile.rankColor || '#64748b'}`,
+                        },
+                      }),
+                      h(
+                        'div',
+                        { style: { display: 'grid', gap: 4 } },
+                        h('div', { style: { fontSize: 16, fontWeight: 700 } }, profile.handle),
+                        h(
+                          'div',
+                          { style: STYLES.rowWrap },
+                          h(Pill, { tone: 'blue' }, profile.rating !== null ? `Rating ${profile.rating}` : 'Unrated'),
+                          h(
+                            Pill,
+                            {
+                              tone:
+                                profile.onlineStatus?.kind === 'online'
+                                  ? 'green'
+                                  : profile.onlineStatus?.kind === 'active_recent'
+                                    ? 'amber'
+                                    : 'neutral',
+                            },
+                            profile.onlineStatus?.label || '未知',
+                          ),
+                        ),
+                      ),
+                    )
+                  : null,
+                h('pre', { style: STYLES.pre }, output),
+              )
+            : h(
+                'div',
+                { className: 'text-theme-muted', style: { fontSize: 13 } },
+                '输入 Codeforces 或 AtCoder 用户名即可查询头像、Rating、登录/活跃状态与最近 Rating 变化曲线；QQ 群内支持指令「cf <用户名>」「at <用户名>」「查用户 cf|at <用户名>」。',
+              ),
+    ),
+  )
+}
+
 function LuckyAcmConsolePage() {
   const { status, error, refresh } = useAcmStatus(POLL_STATUS_MS)
   const [activeTab, setActiveTab] = useState('groups')
@@ -1848,6 +2168,7 @@ function LuckyAcmConsolePage() {
     activeTab === 'groups' ? h(GroupsTab, { status, onUpdated: () => void refresh() }) : null,
     activeTab === 'contests' ? h(ContestsTab) : null,
     activeTab === 'scoreboard' ? h(ScoreboardTab) : null,
+    activeTab === 'users' ? h(UserProfileTab) : null,
     activeTab === 'daily' ? h(DailyTab) : null,
     activeTab === 'judge' ? h(JudgeAndLogsTab) : null,
     activeTab === 'backup' ? h(StateBackupTab, { status, onRestored: () => void refresh() }) : null,

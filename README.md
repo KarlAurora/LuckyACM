@@ -24,6 +24,9 @@
 4. **在线 OJ 选题与 AI 做法判定**
    - 支持输入题号或链接（`CF1900C`、`P1001`、`abc300_d`、任意在线 OJ 链接，或直接 `选题 每日一题`）自动抓取完整题面、时空限制与样例（内网 SSRF 安全防护）。
    - 群成员简述解题思路后，由 AI 教练对照原题约束给出结构化判定：`AC` / `PARTIAL` / `TLE_MLE` / `WA` / `UNCLEAR`，附复杂度分析、反例与不剧透改进提示；另支持 1~3 级渐进式提示（`给提示`）。
+5. **Codeforces / AtCoder 用户资料与 Rating 变化查询**
+   - 支持通过用户名或个人主页链接查询 **Codeforces** 与 **AtCoder**（含 Algorithm / Heuristic 双赛制）用户的 **头像**、**当前 / 最高 Rating 与段位色**、**登录 / 活跃状态**（CF 返回官方实时在线 / 上次在线时间；AtCoder 明确标注官方不公开实时登录态并结合最近参赛与近 30 天公开提交记录展示活跃度）以及 **最近 Rating 变化明细与趋势曲线图**。
+   - 默认渲染为 840px 高清卡片图片发送（零外部资源、内嵌头像与 SVG 折线图、亮/暗双主题）；传入 `-T` 或无浏览器环境时自动回退为 **用户头像 + 纯文本摘要**，并在 WebUI 控制台提供独立查询预览标签页。
 
 ## 常用 QQ 群指令
 
@@ -40,6 +43,9 @@
 | 选定 OJ 题目 | `选题` / `acm.select` | `选题 CF1900C`、`选题 P1001`、`选题 每日一题`、`选题 随机题` |
 | AI 判定做法 | `交做法` / `acm.judge` | `交做法 用二分答案加贪心验证，时间 O(n log V)` |
 | 分步不剧透提示 | `给提示` / `acm.hint` | `给提示 1`、`给提示 2` |
+| 查询 CF 用户 | `cf` / `查cf` / `acm.cf` | `cf tourist`、`cf jiangly -n 8`、`cf tourist -T` |
+| 查询 AtCoder 用户 | `at` / `查at` / `acm.at` | `at tourist`、`at chokudai -H`、`at jiangly -T` |
+| 统一查用户 | `查用户` / `查分` / `rating` / `acm.user` | `查用户 cf tourist`、`查用户 at jiangly`、`查分 https://codeforces.com/profile/tourist` |
 | 查看群状态 | `acm.status` / `acm状态` | `acm状态` |
 
 ## AI 插件对接

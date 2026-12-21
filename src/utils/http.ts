@@ -16,6 +16,7 @@ const BLOCKED_HOSTNAMES = new Set([
 export const DEFAULT_MAX_HTTP_BYTES = 10 * 1024 * 1024 // 10 MiB
 export const CUSTOM_OJ_MAX_HTTP_BYTES = 2 * 1024 * 1024 // 2 MiB
 export const SCOREBOARD_MAX_HTTP_BYTES = 32 * 1024 * 1024 // 32 MiB
+export const AVATAR_MAX_HTTP_BYTES = 2 * 1024 * 1024 // 2 MiB
 const DEFAULT_MAX_REDIRECTS = 3
 
 export type DnsLookupFn = (
@@ -251,6 +252,58 @@ export async function readResponseTextWithLimit(
   }
 }
 
+/** Reads an HTTP response body as raw bytes while enforcing a strict byte limit to prevent OOM. */
+export async function readResponseBytesWithLimit(
+  res: Response,
+  maxBytes: number,
+  sourceLabel: string,
+): Promise<Buffer> {
+  const declaredLen = Number(res.headers.get('content-length'))
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await res.body?.cancel()
+    } catch {
+      // Ignore cancel errors
+    }
+    throw new Error(
+      `响应体大小 (${declaredLen} bytes) 超过安全上限 (${maxBytes} bytes) (${sourceLabel})`,
+    )
+  }
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const ab = await res.arrayBuffer()
+    if (ab.byteLength > maxBytes) {
+      throw new Error(
+        `响应体大小 (${ab.byteLength} bytes) 超过安全上限 (${maxBytes} bytes) (${sourceLabel})`,
+      )
+    }
+    return Buffer.from(ab)
+  }
+
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(
+          `响应体大小超过安全上限 (${maxBytes} bytes) (${sourceLabel})`,
+        )
+      }
+      chunks.push(value)
+    }
+    return Buffer.concat(chunks, totalBytes)
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export interface HttpTextOptions {
   headers?: Record<string, string>
   timeoutMs?: number
@@ -408,6 +461,35 @@ export class AcmHttpClient {
         `JSON 解析失败 (${finalUrl.href}): ${err instanceof Error ? err.message : String(err)}`,
       )
     }
+  }
+
+  async getPublicBuffer(
+    rawUrl: string,
+    options: HttpPublicOptions = {},
+  ): Promise<{ buffer: Buffer; contentType: string; finalUrl: URL }> {
+    const { response, finalUrl } = await this.fetchPublicResponse(rawUrl, {
+      method: 'GET',
+      headers: options.headers,
+      timeoutMs: options.timeoutMs,
+      maxRedirects: options.maxRedirects,
+      dnsLookup: options.dnsLookup,
+      skipDnsCheck: options.skipDnsCheck,
+    })
+    if (!response.ok) {
+      try {
+        await response.body?.cancel()
+      } catch {
+        // Ignore
+      }
+      throw new Error(`HTTP ${response.status} ${response.statusText} (${finalUrl.href})`)
+    }
+    const contentType = response.headers.get('content-type') ?? ''
+    const buffer = await readResponseBytesWithLimit(
+      response,
+      options.maxBytes ?? AVATAR_MAX_HTTP_BYTES,
+      finalUrl.href,
+    )
+    return { buffer, contentType, finalUrl }
   }
 
   async getText(url: string, options: HttpTextOptions = {}): Promise<string> {

@@ -297,7 +297,7 @@ export function createMockContext(options: {
     args: any[] = [],
     optionsObj: Record<string, any> = {},
     sessionOverrides: Parameters<typeof createSession>[0] = {},
-  ): Promise<{ returned: string; replies: string[] }> {
+  ): Promise<{ returned: string; rawResult: any; replies: string[] }> {
     const cmd = commands.get(nameOrAlias)
     if (!cmd || !cmd.action) {
       throw new Error(`Command not registered: ${nameOrAlias}`)
@@ -307,13 +307,16 @@ export function createMockContext(options: {
       { session, command: cmd, options: optionsObj, args, next: async () => {} },
       ...args,
     )
-    const returned =
-      rawResult === undefined || rawResult === null
+    const formatFragment = (frag: any): string =>
+      frag === undefined || frag === null
         ? ''
-        : typeof rawResult === 'string'
-          ? rawResult
-          : rawResult?.attrs?.content ?? String(rawResult)
-    return { returned, replies }
+        : typeof frag === 'string'
+          ? frag
+          : Array.isArray(frag)
+            ? frag.map(formatFragment).join('')
+            : frag?.attrs?.content ?? String(frag)
+    const returned = formatFragment(rawResult)
+    return { returned, rawResult, replies }
   }
 
   async function emitBotMessage(sessionOverrides: Parameters<typeof createSession>[0]) {
